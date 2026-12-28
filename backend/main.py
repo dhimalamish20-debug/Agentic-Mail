@@ -1,0 +1,1632 @@
+"""
+Agentic Mail — Production-Secured FastAPI Backend
+Implements the full 3-Block State-Driven Email Screening & Human Approval Blueprint:
+- Invite-Only Team Authentication (PBKDF2-HMAC-SHA256 + HS256 Bearer Tokens + Role Control)
+- Protected CV Downloads (Authenticated Bearer or Short-Lived Signed Download Tokens)
+- Webhook Secret Guard on /webhooks/inbound/*
+- Live Automated IMAP + SMTP Company Mailbox Sync
+- Stage 0 -> Block 1 -> Block 2 -> Block 3 -> Human Approval + Audit Log + GDPR Cleanup
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy.orm import Session
+
+import auth
+import imap_worker
+import mailer_service
+import models
+import pipeline_engine
+from candidate_extractor import extract_candidate_details
+from config import settings
+from criteria_schemas import ScreeningCriteriaCreate, ScreeningCriteriaResponse
+from database import Base, SessionLocal, engine
+from models import ApplicationState
+from resume_parser import extract_resume_text
+from schemas import (
+    AISettingsUpdateRequest,
+    AcceptInviteRequest,
+    ApplicantCreate,
+    ApplicantResponse,
+    ApplicationDetailResponse,
+    ApplicationSummaryResponse,
+    ApprovalLogResponse,
+    CreateInviteRequest,
+    FounderSetupRequest,
+    HumanDecisionRequest,
+    InboundEmailRequest,
+    InviteResponse,
+    LoginRequest,
+    MailboxConfigRequest,
+    MessageResponse,
+    PipelineCreate,
+    PipelineResponse,
+    PipelineUpdate,
+    QAFormPublicResponse,
+    QASubmissionRequest,
+    ScreeningResponse,
+    UserPublicResponse,
+)
+from templates import GATE_TEMPLATES
+
+
+UPLOAD_DIR = settings.UPLOAD_DIR
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_FILE_SIZE = settings.MAX_FILE_SIZE
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+
+
+def experience_to_days(value: int, unit: str) -> int:
+    conversion = {"days": 1, "weeks": 7, "months": 30, "years": 365}
+    return value * conversion[unit]
+
+
+# ==========================================
+# FASTAPI APPLICATION & DB INIT
+# ==========================================
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if settings.IMAP_ENABLED:
+        imap_worker.imap_worker.start(only_new_from_now=True)
+    yield
+    imap_worker.imap_worker.stop()
+
+
+app = FastAPI(
+    title="Agentic Mail API",
+    description="AI-powered 3-block email screening and human-in-the-loop approval assistant",
+    version="2.2.0",
+    lifespan=lifespan,
+)
+
+Base.metadata.create_all(bind=engine)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(set(settings.CORS_ORIGINS + [settings.FRONTEND_URL])),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+# ==========================================
+# SERIALIZATION HELPERS
+# ==========================================
+
+def _serialize_pipeline(db: Session, p: models.Pipeline) -> PipelineResponse:
+    total_apps = db.query(models.Application).filter(models.Application.pipeline_id == p.id).count()
+    awaiting = (
+        db.query(models.Application)
+        .filter(
+            models.Application.pipeline_id == p.id,
+            models.Application.current_state == ApplicationState.AWAITING_HUMAN_APPROVAL,
+        )
+        .count()
+    )
+    return PipelineResponse(
+        id=p.id,
+        name=p.name,
+        category=p.category,
+        description=p.description,
+        intake_email=p.intake_email,
+        trigger_keywords=p.trigger_keywords or [],
+        require_document=p.require_document,
+        required_doc_type=p.required_doc_type,
+        allow_portfolio_link=p.allow_portfolio_link,
+        block2_criteria=p.block2_criteria or {},
+        block3_questions=p.block3_questions or [],
+        qa_pass_threshold=p.qa_pass_threshold,
+        approval_email_subject=p.approval_email_subject,
+        approval_email_template=p.approval_email_template,
+        rejection_email_template=p.rejection_email_template,
+        calendar_booking_link=p.calendar_booking_link,
+        shadow_mode=p.shadow_mode,
+        auto_reject_fails=p.auto_reject_fails,
+        data_retention_days=p.data_retention_days,
+        slack_webhook_url=p.slack_webhook_url,
+        is_active=p.is_active,
+        created_at=p.created_at,
+        updated_at=p.updated_at,
+        application_count=total_apps,
+        awaiting_approval_count=awaiting,
+    )
+
+
+def _serialize_application_summary(app_obj: models.Application) -> ApplicationSummaryResponse:
+    screening = app_obj.screening
+    shadow_count = sum(1 for m in (app_obj.messages or []) if m.direction == "shadow_outbound")
+    has_resume = bool(app_obj.resume_path and Path(app_obj.resume_path).exists())
+    signed_resume_url = (
+        f"{settings.BACKEND_URL}/applications/{app_obj.id}/resume?download_token={auth.create_cv_download_token(app_obj.id)}"
+        if has_resume
+        else None
+    )
+    return ApplicationSummaryResponse(
+        id=app_obj.id,
+        pipeline_id=app_obj.pipeline_id,
+        pipeline_name=app_obj.pipeline.name if app_obj.pipeline else "Unknown Pipeline",
+        pipeline_shadow_mode=bool(app_obj.pipeline.shadow_mode) if app_obj.pipeline else False,
+        sender_name=app_obj.sender_name,
+        sender_email=app_obj.sender_email,
+        subject=app_obj.subject,
+        current_state=app_obj.current_state,
+        thread_id=app_obj.thread_id,
+        reply_to_token=app_obj.reply_to_token,
+        qa_form_token=app_obj.qa_form_token,
+        overall_score=app_obj.overall_score,
+        block1_passed=app_obj.block1_passed,
+        block2_passed=app_obj.block2_passed,
+        block3_passed=app_obj.block3_passed,
+        reminder_count=app_obj.reminder_count,
+        ai_outbound_count=app_obj.ai_outbound_count,
+        prompt_injection_flagged=app_obj.prompt_injection_flagged,
+        prompt_injection_notes=app_obj.prompt_injection_notes,
+        resume_filename=app_obj.resume_filename,
+        has_resume=has_resume,
+        resume_download_url=signed_resume_url,
+        pre_drafted_subject=app_obj.pre_drafted_subject,
+        pre_drafted_reply=app_obj.pre_drafted_reply,
+        evidence_highlights=(screening.evidence_highlights if screening else []) or [],
+        block2_score=screening.block2_score if screening else None,
+        block3_score=screening.block3_score if screening else None,
+        shadow_draft_count=shadow_count,
+        is_anonymized=app_obj.is_anonymized,
+        created_at=app_obj.created_at,
+        updated_at=app_obj.updated_at,
+    )
+
+
+def _serialize_application_detail(app_obj: models.Application) -> ApplicationDetailResponse:
+    summary = _serialize_application_summary(app_obj)
+    return ApplicationDetailResponse(
+        **summary.model_dump(),
+        messages=[MessageResponse.model_validate(m) for m in (app_obj.messages or [])],
+        screening=ScreeningResponse.model_validate(app_obj.screening) if app_obj.screening else None,
+        approval_logs=[ApprovalLogResponse.model_validate(l) for l in (app_obj.approval_logs or [])],
+        qa_form_url=f"{settings.FRONTEND_URL}/qa/{app_obj.qa_form_token}",
+        calendar_booking_link=app_obj.pipeline.calendar_booking_link if app_obj.pipeline else None,
+    )
+
+
+# ==========================================
+# PUBLIC HEALTH CHECK (NO SENSITIVE DATA)
+# ==========================================
+
+@app.get("/")
+def home():
+    return {"message": "Agentic Mail API", "status": "running", "version": "2.2.0"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "healthy", "application": "Agentic Mail"}
+
+
+# ==========================================
+# INVITE-ONLY TEAM AUTHENTICATION
+# ==========================================
+
+@app.get("/auth/status")
+def auth_status(db: Session = Depends(get_db)):
+    user_count = db.query(models.User).count()
+    return {
+        "initialized": user_count > 0,
+        "invite_only": True,
+    }
+
+
+@app.post("/auth/setup")
+def setup_founder_account(payload: FounderSetupRequest, db: Session = Depends(get_db)):
+    """One-time Founder Admin account creation. Permanently locked once 1 user exists."""
+    if db.query(models.User).count() > 0:
+        raise HTTPException(
+            status_code=403,
+            detail="Workspace already initialized. New team members must join via an Admin invite link.",
+        )
+
+    email_norm = payload.email.strip().lower()
+    founder = models.User(
+        full_name=payload.full_name.strip(),
+        email=email_norm,
+        password_hash=auth.hash_password(payload.password),
+        role="admin",
+        is_active=True,
+        last_login_at=datetime.now(timezone.utc),
+    )
+    db.add(founder)
+    db.commit()
+    db.refresh(founder)
+
+    token = auth.create_access_token(founder)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": UserPublicResponse.model_validate(founder),
+    }
+
+
+@app.post("/auth/login")
+def login_user(payload: LoginRequest, db: Session = Depends(get_db)):
+    email_norm = payload.email.strip().lower()
+    user = db.query(models.User).filter(models.User.email == email_norm).first()
+    if not user or not auth.verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="This account has been deactivated by an Admin")
+
+    user.last_login_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(user)
+
+    token = auth.create_access_token(user)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": UserPublicResponse.model_validate(user),
+    }
+
+
+@app.get("/auth/me", response_model=UserPublicResponse)
+def get_me(current_user: models.User = Depends(auth.require_auth)):
+    return UserPublicResponse.model_validate(current_user)
+
+
+@app.get("/auth/invites/verify/{invite_token}")
+def verify_invite_public(invite_token: str, db: Session = Depends(get_db)):
+    inv = db.query(models.TeamInvite).filter(models.TeamInvite.token == invite_token).first()
+    if not inv or inv.used or inv.expires_at < datetime.now(timezone.utc):
+        raise HTTPException(status_code=404, detail="Invite link is invalid, already used, or expired")
+    return {"email": inv.email, "role": inv.role, "expires_at": inv.expires_at}
+
+
+@app.post("/auth/accept-invite")
+def accept_team_invite(payload: AcceptInviteRequest, db: Session = Depends(get_db)):
+    inv = db.query(models.TeamInvite).filter(models.TeamInvite.token == payload.token).first()
+    if not inv or inv.used or inv.expires_at < datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="Invite link is invalid, already used, or expired")
+
+    existing = db.query(models.User).filter(models.User.email == inv.email.lower()).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="An account with this email already exists. Please sign in.")
+
+    new_user = models.User(
+        full_name=payload.full_name.strip(),
+        email=inv.email.lower(),
+        password_hash=auth.hash_password(payload.password),
+        role=inv.role,
+        is_active=True,
+        last_login_at=datetime.now(timezone.utc),
+    )
+    inv.used = True
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+
+    token = auth.create_access_token(new_user)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": UserPublicResponse.model_validate(new_user),
+    }
+
+
+@app.post("/auth/invites", response_model=InviteResponse)
+def create_team_invite(
+    payload: CreateInviteRequest,
+    admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    email_norm = payload.email.strip().lower()
+    if db.query(models.User).filter(models.User.email == email_norm).first():
+        raise HTTPException(status_code=409, detail="This person is already a team member")
+
+    token = secrets.token_urlsafe(24)
+    inv = models.TeamInvite(
+        email=email_norm,
+        role=payload.role,
+        token=token,
+        invited_by_id=admin.id,
+        used=False,
+        expires_at=datetime.now(timezone.utc) + timedelta(days=7),
+    )
+    db.add(inv)
+    db.commit()
+    db.refresh(inv)
+    return InviteResponse(
+        id=inv.id,
+        email=inv.email,
+        role=inv.role,
+        token=inv.token,
+        invite_url=f"{settings.FRONTEND_URL}/?invite={inv.token}",
+        used=inv.used,
+        expires_at=inv.expires_at,
+        created_at=inv.created_at,
+    )
+
+
+@app.get("/auth/invites", response_model=list[InviteResponse])
+def list_team_invites(
+    _admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    invites = db.query(models.TeamInvite).order_by(models.TeamInvite.created_at.desc()).limit(50).all()
+    return [
+        InviteResponse(
+            id=inv.id,
+            email=inv.email,
+            role=inv.role,
+            token=inv.token,
+            invite_url=f"{settings.FRONTEND_URL}/?invite={inv.token}",
+            used=inv.used,
+            expires_at=inv.expires_at,
+            created_at=inv.created_at,
+        )
+        for inv in invites
+    ]
+
+
+@app.get("/auth/users", response_model=list[UserPublicResponse])
+def list_team_users(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    users = db.query(models.User).order_by(models.User.created_at.asc()).all()
+    return [UserPublicResponse.model_validate(u) for u in users]
+
+
+@app.post("/auth/users/{user_id}/toggle-active", response_model=UserPublicResponse)
+def toggle_user_active(
+    user_id: int,
+    admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    if user_id == admin.id:
+        raise HTTPException(status_code=400, detail="You cannot deactivate your own admin account")
+    target = db.query(models.User).filter(models.User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    target.is_active = not target.is_active
+    db.commit()
+    db.refresh(target)
+    return UserPublicResponse.model_validate(target)
+
+
+# ==========================================
+# SYSTEM STATUS & ADMIN AI / SECURITY SETTINGS
+# ==========================================
+
+@app.get("/system/status")
+def system_status(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    return {
+        "llm_provider": settings.active_llm_provider(),
+        "llm_fast_model": (
+            settings.GEMINI_FAST_MODEL
+            if settings.active_llm_provider() == "gemini"
+            else settings.OPENAI_FAST_MODEL
+            if settings.active_llm_provider() == "openai"
+            else "deterministic-local-v2"
+        ),
+        "llm_reasoning_model": (
+            settings.GEMINI_REASONING_MODEL
+            if settings.active_llm_provider() == "gemini"
+            else settings.OPENAI_REASONING_MODEL
+            if settings.active_llm_provider() == "openai"
+            else "deterministic-local-v2"
+        ),
+        "email_provider": settings.active_email_provider(),
+        "inbound_domain": settings.INBOUND_DOMAIN,
+        "max_ai_outbound_per_thread": settings.MAX_AI_OUTBOUND_PER_THREAD,
+        "slack_configured": bool(settings.SLACK_WEBHOOK_URL),
+        "webhook_secret_enabled": bool(settings.WEBHOOK_SECRET),
+        "gemini_configured": bool(settings.GEMINI_API_KEY),
+        "openai_configured": bool(settings.OPENAI_API_KEY),
+        "webhook_endpoints": {
+            "generic_json": f"{settings.BACKEND_URL}/webhooks/inbound",
+            "postmark": f"{settings.BACKEND_URL}/webhooks/inbound/postmark",
+            "resend": f"{settings.BACKEND_URL}/webhooks/inbound/resend",
+            "simulator_multipart": f"{settings.BACKEND_URL}/webhooks/simulate",
+        },
+        "pipeline_count": db.query(models.Pipeline).count(),
+        "application_count": db.query(models.Application).count(),
+        "mailbox": imap_worker.imap_worker.get_status(),
+    }
+
+
+@app.get("/settings/security")
+def get_security_settings(_admin: models.User = Depends(auth.require_admin)):
+    return {
+        "llm_provider": settings.LLM_PROVIDER,
+        "active_llm_provider": settings.active_llm_provider(),
+        "gemini_configured": bool(settings.GEMINI_API_KEY),
+        "openai_configured": bool(settings.OPENAI_API_KEY),
+        "slack_configured": bool(settings.SLACK_WEBHOOK_URL),
+        "webhook_secret": settings.WEBHOOK_SECRET,
+        "webhook_header_name": "X-Webhook-Secret",
+    }
+
+
+@app.post("/settings/ai")
+def update_ai_and_security_settings(
+    payload: AISettingsUpdateRequest,
+    _admin: models.User = Depends(auth.require_admin),
+):
+    updates: dict[str, str] = {"LLM_PROVIDER": payload.llm_provider}
+    if payload.gemini_api_key is not None and payload.gemini_api_key.strip():
+        updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
+    if payload.openai_api_key is not None and payload.openai_api_key.strip():
+        updates["OPENAI_API_KEY"] = payload.openai_api_key.strip()
+    if payload.slack_webhook_url is not None:
+        updates["SLACK_WEBHOOK_URL"] = payload.slack_webhook_url.strip()
+    if payload.rotate_webhook_secret:
+        updates["WEBHOOK_SECRET"] = f"whsec_{secrets.token_urlsafe(24)}"
+
+    settings.save_env_updates(updates)
+    return {
+        "message": f"Settings saved! Active AI provider: {settings.active_llm_provider().upper()}",
+        "active_llm_provider": settings.active_llm_provider(),
+        "gemini_configured": bool(settings.GEMINI_API_KEY),
+        "openai_configured": bool(settings.OPENAI_API_KEY),
+        "webhook_secret": settings.WEBHOOK_SECRET,
+    }
+
+
+# ==========================================
+# LIVE REAL MAILBOX AUTO-SYNC (IMAP + SMTP)
+# ==========================================
+
+PROVIDER_HOSTS = {
+    "gmail": ("imap.gmail.com", 993, "smtp.gmail.com", 587),
+    "outlook": ("outlook.office365.com", 993, "smtp.office365.com", 587),
+}
+
+
+@app.get("/mailbox/status")
+def get_mailbox_status(_user: models.User = Depends(auth.require_auth)):
+    return imap_worker.imap_worker.get_status()
+
+
+@app.post("/mailbox/configure")
+def configure_live_mailbox(
+    payload: MailboxConfigRequest,
+    _admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    if payload.provider in PROVIDER_HOSTS:
+        imap_host, imap_port, smtp_host, smtp_port = PROVIDER_HOSTS[payload.provider]
+    else:
+        if not payload.imap_host or not payload.smtp_host:
+            raise HTTPException(status_code=400, detail="Custom provider requires imap_host and smtp_host")
+        imap_host = payload.imap_host.strip()
+        imap_port = payload.imap_port
+        smtp_host = payload.smtp_host.strip()
+        smtp_port = payload.smtp_port
+
+    email_user = payload.email_user.strip().lower()
+    app_password = payload.app_password.strip().replace(" ", "")
+
+    check = imap_worker.test_mailbox_credentials(
+        imap_host=imap_host,
+        imap_port=imap_port,
+        smtp_host=smtp_host,
+        smtp_port=smtp_port,
+        email_user=email_user,
+        app_password=app_password,
+        smtp_use_tls=True,
+    )
+    if not check["ok"]:
+        raise HTTPException(
+            status_code=400,
+            detail=" | ".join(check["errors"]) or "Could not authenticate with mailbox",
+        )
+
+    domain = email_user.split("@")[1] if "@" in email_user else "agenticmail.local"
+    imap_worker.imap_worker.stop()
+    settings.save_env_updates(
+        {
+            "IMAP_ENABLED": "true",
+            "IMAP_HOST": imap_host,
+            "IMAP_PORT": str(imap_port),
+            "IMAP_USER": email_user,
+            "IMAP_PASSWORD": app_password,
+            "IMAP_POLL_SECONDS": str(payload.poll_seconds),
+            "EMAIL_PROVIDER": "smtp",
+            "SMTP_HOST": smtp_host,
+            "SMTP_PORT": str(smtp_port),
+            "SMTP_USER": email_user,
+            "SMTP_PASSWORD": app_password,
+            "SMTP_USE_TLS": "true",
+            "EMAIL_FROM_ADDRESS": email_user,
+            "EMAIL_FROM_NAME": payload.from_name.strip() or "Agentic Mail Assistant",
+            "INBOUND_DOMAIN": domain,
+        }
+    )
+
+    updated_pipelines = 0
+    if payload.update_pipelines_intake_email:
+        for p in db.query(models.Pipeline).all():
+            if not p.intake_email or p.intake_email.endswith(".local"):
+                p.intake_email = email_user
+                updated_pipelines += 1
+        db.commit()
+
+    imap_worker.imap_worker.start(only_new_from_now=payload.only_new_from_now)
+    return {
+        "message": f"Connected to {email_user}! Automated inbox sync is now live (checking every {payload.poll_seconds}s).",
+        "updated_pipelines": updated_pipelines,
+        "status": imap_worker.imap_worker.get_status(),
+    }
+
+
+@app.post("/mailbox/sync-now")
+def sync_mailbox_now(
+    include_today_unseen: bool = Query(default=True),
+    _user: models.User = Depends(auth.require_auth),
+):
+    if not (settings.IMAP_HOST and settings.IMAP_USER and settings.IMAP_PASSWORD):
+        raise HTTPException(status_code=400, detail="No live mailbox connected yet. Configure it in Connect Email first.")
+    res = imap_worker.imap_worker.poll_once(include_today_unseen=include_today_unseen)
+    return {**res, "status_snapshot": imap_worker.imap_worker.get_status()}
+
+
+@app.post("/mailbox/disconnect")
+def disconnect_live_mailbox(_admin: models.User = Depends(auth.require_admin)):
+    imap_worker.imap_worker.stop()
+    settings.save_env_updates({"IMAP_ENABLED": "false"})
+    return {"message": "Automated mailbox polling paused.", "status": imap_worker.imap_worker.get_status()}
+
+
+# ==========================================
+# READY-MADE GATE TEMPLATES (PROTECTED)
+# ==========================================
+
+@app.get("/templates")
+def list_gate_templates(_user: models.User = Depends(auth.require_auth)):
+    return GATE_TEMPLATES
+
+
+@app.post("/templates/{template_id}/instantiate", response_model=PipelineResponse)
+def instantiate_template(
+    template_id: str,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    tpl = next((t for t in GATE_TEMPLATES if t["template_id"] == template_id), None)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Template not found")
+
+    data = dict(tpl["payload"])
+    if settings.IMAP_USER:
+        data["intake_email"] = settings.IMAP_USER
+    new_pipeline = models.Pipeline(
+        name=data["name"],
+        category=data["category"],
+        description=data.get("description"),
+        intake_email=data["intake_email"],
+        trigger_keywords=data.get("trigger_keywords", []),
+        require_document=data.get("require_document", True),
+        required_doc_type=data.get("required_doc_type", "CV / Resume"),
+        allow_portfolio_link=data.get("allow_portfolio_link", True),
+        block2_criteria=data.get("block2_criteria", {}),
+        block3_questions=data.get("block3_questions", []),
+        qa_pass_threshold=data.get("qa_pass_threshold", 65),
+        approval_email_subject=data.get("approval_email_subject", "Next steps: {pipeline_name}"),
+        approval_email_template=data.get("approval_email_template", ""),
+        rejection_email_template=data.get("rejection_email_template", ""),
+        calendar_booking_link=data.get("calendar_booking_link"),
+        shadow_mode=data.get("shadow_mode", False),
+        auto_reject_fails=data.get("auto_reject_fails", False),
+        data_retention_days=data.get("data_retention_days", 90),
+        is_active=True,
+    )
+    db.add(new_pipeline)
+    db.commit()
+    db.refresh(new_pipeline)
+    return _serialize_pipeline(db, new_pipeline)
+
+
+# ==========================================
+# PIPELINES CRUD (PROTECTED)
+# ==========================================
+
+@app.get("/pipelines", response_model=list[PipelineResponse])
+def list_pipelines(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    pipelines = db.query(models.Pipeline).order_by(models.Pipeline.created_at.desc()).all()
+    return [_serialize_pipeline(db, p) for p in pipelines]
+
+
+@app.post("/pipelines", response_model=PipelineResponse)
+def create_pipeline(
+    payload: PipelineCreate,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    new_pipeline = models.Pipeline(
+        name=payload.name,
+        category=payload.category,
+        description=payload.description,
+        intake_email=payload.intake_email.strip().lower(),
+        trigger_keywords=payload.trigger_keywords,
+        require_document=payload.require_document,
+        required_doc_type=payload.required_doc_type,
+        allow_portfolio_link=payload.allow_portfolio_link,
+        block2_criteria=payload.block2_criteria.model_dump(),
+        block3_questions=[q.model_dump() for q in payload.block3_questions],
+        qa_pass_threshold=payload.qa_pass_threshold,
+        approval_email_subject=payload.approval_email_subject,
+        approval_email_template=payload.approval_email_template,
+        rejection_email_template=payload.rejection_email_template,
+        calendar_booking_link=payload.calendar_booking_link,
+        shadow_mode=payload.shadow_mode,
+        auto_reject_fails=payload.auto_reject_fails,
+        data_retention_days=payload.data_retention_days,
+        slack_webhook_url=payload.slack_webhook_url,
+        is_active=payload.is_active,
+    )
+    db.add(new_pipeline)
+    db.commit()
+    db.refresh(new_pipeline)
+    return _serialize_pipeline(db, new_pipeline)
+
+
+@app.get("/pipelines/{pipeline_id}", response_model=PipelineResponse)
+def get_pipeline(
+    pipeline_id: int,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    p = db.query(models.Pipeline).filter(models.Pipeline.id == pipeline_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="Pipeline not found")
+    return _serialize_pipeline(db, p)
+
+
+@app.put("/pipelines/{pipeline_id}", response_model=PipelineResponse)
+def update_pipeline(
+    pipeline_id: int,
+    payload: PipelineUpdate,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    p = db.query(models.Pipeline).filter(models.Pipeline.id == pipeline_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="Pipeline not found")
+
+    update_data = payload.model_dump(exclude_unset=True)
+    if "block2_criteria" in update_data and update_data["block2_criteria"] is not None:
+        update_data["block2_criteria"] = payload.block2_criteria.model_dump()
+    if "block3_questions" in update_data and update_data["block3_questions"] is not None:
+        update_data["block3_questions"] = [q.model_dump() for q in payload.block3_questions]
+    if "intake_email" in update_data and update_data["intake_email"]:
+        update_data["intake_email"] = update_data["intake_email"].strip().lower()
+
+    for field, val in update_data.items():
+        setattr(p, field, val)
+
+    db.commit()
+    db.refresh(p)
+    return _serialize_pipeline(db, p)
+
+
+@app.delete("/pipelines/{pipeline_id}")
+def delete_pipeline(
+    pipeline_id: int,
+    _admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    p = db.query(models.Pipeline).filter(models.Pipeline.id == pipeline_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="Pipeline not found")
+    db.delete(p)
+    db.commit()
+    return {"message": "Pipeline deleted", "pipeline_id": pipeline_id}
+
+
+# ==========================================
+# STAGE 0: INBOUND EMAIL WEBHOOKS (SECRET-GUARDED)
+# ==========================================
+
+@app.post("/webhooks/inbound", dependencies=[Depends(auth.verify_webhook_secret)])
+def inbound_generic_webhook(payload: InboundEmailRequest, db: Session = Depends(get_db)):
+    try:
+        return pipeline_engine.process_inbound_email(
+            db=db,
+            sender_email=payload.sender_email,
+            recipient_email=payload.recipient_email,
+            subject=payload.subject,
+            body=payload.body,
+            sender_name=payload.sender_name,
+            message_id=payload.message_id,
+            in_reply_to=payload.in_reply_to,
+            references=payload.references,
+            headers=payload.headers,
+            attachments=[a.model_dump() for a in payload.attachments],
+            explicit_pipeline_id=payload.pipeline_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/webhooks/inbound/postmark", dependencies=[Depends(auth.verify_webhook_secret)])
+async def inbound_postmark_webhook(request: Request, db: Session = Depends(get_db)):
+    data = await request.json()
+    headers = {h.get("Name", ""): h.get("Value", "") for h in data.get("Headers", [])}
+    attachments = [
+        {
+            "filename": a.get("Name", "attachment.pdf"),
+            "content_base64": a.get("Content"),
+            "content_type": a.get("ContentType", "application/pdf"),
+        }
+        for a in data.get("Attachments", [])
+    ]
+    from_full = data.get("FromFull") or {}
+    to_full = (data.get("ToFull") or [{}])[0]
+
+    try:
+        return pipeline_engine.process_inbound_email(
+            db=db,
+            sender_email=from_full.get("Email") or data.get("From", ""),
+            sender_name=from_full.get("Name") or data.get("FromName"),
+            recipient_email=to_full.get("Email") or data.get("OriginalRecipient") or data.get("To", ""),
+            subject=data.get("Subject", ""),
+            body=data.get("TextBody") or data.get("StrippedTextReply") or "",
+            message_id=data.get("MessageID") or headers.get("Message-ID"),
+            in_reply_to=headers.get("In-Reply-To"),
+            references=headers.get("References"),
+            headers=headers,
+            attachments=attachments,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/webhooks/inbound/resend", dependencies=[Depends(auth.verify_webhook_secret)])
+async def inbound_resend_webhook(request: Request, db: Session = Depends(get_db)):
+    payload = await request.json()
+    data = payload.get("data", payload)
+    from_raw = data.get("from") or ""
+    sender_email = from_raw
+    sender_name = None
+    if "<" in from_raw and ">" in from_raw:
+        sender_name = from_raw.split("<")[0].strip().strip('"')
+        sender_email = from_raw.split("<")[1].split(">")[0].strip()
+
+    to_list = data.get("to") or []
+    recipient = to_list[0] if isinstance(to_list, list) and to_list else str(to_list or settings.EMAIL_FROM_ADDRESS)
+
+    attachments = [
+        {
+            "filename": a.get("filename", "attachment.pdf"),
+            "content_base64": a.get("content"),
+            "content_type": a.get("content_type", "application/pdf"),
+        }
+        for a in data.get("attachments", [])
+    ]
+    headers = data.get("headers") or {}
+
+    try:
+        return pipeline_engine.process_inbound_email(
+            db=db,
+            sender_email=sender_email,
+            sender_name=sender_name,
+            recipient_email=recipient,
+            subject=data.get("subject", ""),
+            body=data.get("text") or data.get("body") or "",
+            message_id=data.get("message_id") or headers.get("Message-ID"),
+            in_reply_to=headers.get("In-Reply-To"),
+            references=headers.get("References"),
+            headers=headers,
+            attachments=attachments,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/webhooks/simulate")
+async def simulate_inbound_email_multipart(
+    sender_email: str = Form(...),
+    sender_name: str | None = Form(default=None),
+    recipient_email: str = Form(default="careers@agenticmail.local"),
+    subject: str = Form(default=""),
+    body: str = Form(default=""),
+    pipeline_id: int | None = Form(default=None),
+    headers_json: str = Form(default="{}"),
+    in_reply_to: str | None = Form(default=None),
+    resume_text_override: str | None = Form(default=None),
+    file: UploadFile | None = File(default=None),
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    try:
+        headers = json.loads(headers_json) if headers_json else {}
+    except Exception:
+        headers = {}
+
+    attachments: list[dict[str, Any]] = []
+    if file is not None and file.filename:
+        ext = Path(file.filename).suffix.lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only PDF, DOCX, and TXT files are supported")
+        raw = await file.read(MAX_FILE_SIZE + 1)
+        await file.close()
+        if len(raw) > MAX_FILE_SIZE:
+            raise HTTPException(status_code=413, detail="File exceeds maximum allowed size")
+        if raw:
+            attachments.append(
+                {
+                    "filename": file.filename,
+                    "content_base64": base64.b64encode(raw).decode("ascii"),
+                    "content_type": file.content_type or "application/pdf",
+                }
+            )
+    elif resume_text_override and resume_text_override.strip():
+        attachments.append(
+            {
+                "filename": f"{(sender_name or 'candidate').lower().replace(' ', '_')}_cv.txt",
+                "content_text": resume_text_override.strip(),
+                "content_type": "text/plain",
+            }
+        )
+
+    try:
+        return pipeline_engine.process_inbound_email(
+            db=db,
+            sender_email=sender_email,
+            sender_name=sender_name,
+            recipient_email=recipient_email,
+            subject=subject,
+            body=body,
+            in_reply_to=in_reply_to,
+            headers=headers,
+            attachments=attachments,
+            explicit_pipeline_id=pipeline_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ==========================================
+# APPLICATIONS & 3-TAB APPROVAL QUEUE (PROTECTED)
+# ==========================================
+
+@app.get("/applications", response_model=list[ApplicationSummaryResponse])
+def list_applications(
+    tab: str | None = Query(default=None),
+    pipeline_id: int | None = Query(default=None),
+    search: str | None = Query(default=None),
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    query = db.query(models.Application)
+    if pipeline_id:
+        query = query.filter(models.Application.pipeline_id == pipeline_id)
+
+    if tab == "approval":
+        query = query.filter(models.Application.current_state == ApplicationState.AWAITING_HUMAN_APPROVAL)
+    elif tab == "in_progress":
+        query = query.filter(models.Application.current_state.in_(ApplicationState.IN_PROGRESS_STATES))
+    elif tab == "borderline":
+        query = query.filter(models.Application.current_state == ApplicationState.BLOCK2_BORDERLINE)
+    elif tab == "screened_out":
+        query = query.filter(models.Application.current_state.in_(ApplicationState.SCREENED_OUT_STATES))
+    elif tab == "approved":
+        query = query.filter(models.Application.current_state == ApplicationState.APPROVED_AND_SENT)
+
+    apps = query.order_by(models.Application.updated_at.desc(), models.Application.created_at.desc()).all()
+    if search:
+        s = search.strip().lower()
+        apps = [
+            a
+            for a in apps
+            if s in (a.sender_name or "").lower()
+            or s in (a.sender_email or "").lower()
+            or s in (a.subject or "").lower()
+            or s in (a.pipeline.name if a.pipeline else "").lower()
+        ]
+    return [_serialize_application_summary(a) for a in apps]
+
+
+@app.get("/applications/{application_id}", response_model=ApplicationDetailResponse)
+def get_application_detail(
+    application_id: int,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    app_obj = db.query(models.Application).filter(models.Application.id == application_id).first()
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="Application not found")
+    return _serialize_application_detail(app_obj)
+
+
+@app.get("/applications/{application_id}/resume")
+def download_application_resume(
+    application_id: int,
+    download_token: str | None = Query(default=None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(auth.security_scheme),
+    db: Session = Depends(get_db),
+):
+    """Protected CV download: requires either a valid team Bearer token OR a short-lived signed download_token."""
+    authorized = False
+    if download_token and auth.verify_cv_download_token(download_token, application_id):
+        authorized = True
+    elif credentials and credentials.credentials:
+        payload = auth.decode_access_token(credentials.credentials)
+        if payload and payload.get("sub"):
+            user = db.query(models.User).filter(models.User.id == int(payload["sub"]), models.User.is_active == True).first()  # noqa: E712
+            if user:
+                authorized = True
+
+    if not authorized:
+        raise HTTPException(status_code=401, detail="Unauthorized CV download request")
+
+    app_obj = db.query(models.Application).filter(models.Application.id == application_id).first()
+    if not app_obj or not app_obj.resume_path:
+        raise HTTPException(status_code=404, detail="No document stored for this application")
+    path = Path(app_obj.resume_path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Stored document file not found on disk")
+    return FileResponse(path=str(path), filename=app_obj.resume_filename or path.name)
+
+
+@app.post("/applications/{application_id}/decision", response_model=ApprovalLogResponse)
+def decide_application(
+    application_id: int,
+    decision: HumanDecisionRequest,
+    current_user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    app_obj = db.query(models.Application).filter(models.Application.id == application_id).first()
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="Application not found")
+
+    approver_label = f"{current_user.full_name} ({current_user.email})"
+    log = pipeline_engine.execute_human_decision(
+        db=db,
+        application=app_obj,
+        action=decision.action,
+        approver_name=approver_label,
+        approver_channel="web_dashboard",
+        final_subject=decision.final_subject,
+        final_body=decision.final_body,
+        send_rejection_email=decision.send_rejection_email,
+        notes=decision.notes,
+    )
+    return ApprovalLogResponse.model_validate(log)
+
+
+@app.post("/applications/{application_id}/promote")
+def promote_borderline(
+    application_id: int,
+    current_user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    app_obj = db.query(models.Application).filter(models.Application.id == application_id).first()
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if app_obj.current_state != ApplicationState.BLOCK2_BORDERLINE:
+        raise HTTPException(status_code=400, detail="Only BLOCK2_BORDERLINE applications can be promoted")
+    approver_label = f"{current_user.full_name} ({current_user.email})"
+    return pipeline_engine.promote_borderline_application(db, app_obj, approver_name=approver_label)
+
+
+@app.post("/applications/{application_id}/simulate-cv-reply")
+async def simulate_cv_reply_for_waiting(
+    application_id: int,
+    resume_text: str | None = Form(default=None),
+    body: str = Form(default="Sorry about that! Here is my CV attached."),
+    file: UploadFile | None = File(default=None),
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    app_obj = db.query(models.Application).filter(models.Application.id == application_id).first()
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="Application not found")
+
+    attachments: list[dict[str, Any]] = []
+    if file is not None and file.filename:
+        raw = await file.read(MAX_FILE_SIZE + 1)
+        await file.close()
+        attachments.append(
+            {
+                "filename": file.filename,
+                "content_base64": base64.b64encode(raw).decode("ascii"),
+                "content_type": file.content_type or "application/pdf",
+            }
+        )
+    elif resume_text and resume_text.strip():
+        attachments.append(
+            {
+                "filename": f"{(app_obj.sender_name or 'applicant').lower().replace(' ', '_')}_cv.txt",
+                "content_text": resume_text.strip(),
+                "content_type": "text/plain",
+            }
+        )
+    else:
+        raise HTTPException(status_code=400, detail="Attach a PDF/DOCX/TXT file or provide resume_text")
+
+    reply_to = mailer_service.make_reply_to_address(app_obj.pipeline, app_obj)
+    return pipeline_engine.process_inbound_email(
+        db=db,
+        sender_email=app_obj.sender_email,
+        sender_name=app_obj.sender_name,
+        recipient_email=reply_to,
+        subject=f"Re: {app_obj.subject}",
+        body=body,
+        attachments=attachments,
+        explicit_pipeline_id=app_obj.pipeline_id,
+    )
+
+
+@app.post("/applications/{application_id}/one-click-links")
+def get_one_click_approval_links(
+    application_id: int,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    app_obj = db.query(models.Application).filter(models.Application.id == application_id).first()
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="Application not found")
+    return mailer_service.build_one_click_links(application_id)
+
+
+# ==========================================
+# SIGNED 1-CLICK APPROVAL HANDLER (HMAC-SIGNED)
+# ==========================================
+
+@app.get("/approvals/one-click", response_class=HTMLResponse)
+def one_click_approval_handler(token: str = Query(...), db: Session = Depends(get_db)):
+    verified = mailer_service.verify_one_click_token(token)
+    if not verified:
+        return HTMLResponse(
+            "<html><body style='font-family:sans-serif;padding:48px;text-align:center'>"
+            "<h2>Invalid or Expired Approval Link</h2><p>Please open the Agentic Mail dashboard directly.</p>"
+            "</body></html>",
+            status_code=400,
+        )
+
+    app_id, action = verified
+    app_obj = db.query(models.Application).filter(models.Application.id == app_id).first()
+    if not app_obj:
+        return HTMLResponse("<h2>Application not found</h2>", status_code=404)
+
+    if app_obj.current_state in {ApplicationState.APPROVED_AND_SENT, ApplicationState.HUMAN_REJECTED}:
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;padding:48px;text-align:center'>"
+            f"<h2>Already Processed ({app_obj.current_state})</h2>"
+            f"<p>No duplicate email was sent.</p>"
+            f"<p><a href='{settings.FRONTEND_URL}'>Return to Dashboard</a></p>"
+            f"</body></html>"
+        )
+
+    decision_action = "approve_and_send" if action == "approve" else "reject"
+    log = pipeline_engine.execute_human_decision(
+        db=db,
+        application=app_obj,
+        action=decision_action,
+        approver_name="1-Click Signed Notification",
+        approver_channel="email_digest_or_slack",
+        send_rejection_email=(action == "reject"),
+    )
+
+    color = "#16a34a" if action == "approve" else "#dc2626"
+    headline = "Approved & Final Email Auto-Sent!" if action == "approve" else "Candidate Rejected & Logged"
+    return HTMLResponse(
+        f"<html><body style='font-family:system-ui,sans-serif;background:#f8fafc;padding:48px'>"
+        f"<div style='max-width:520px;margin:auto;background:white;border-radius:16px;padding:32px;box-shadow:0 4px 20px rgba(0,0,0,0.06)'>"
+        f"<h2 style='color:{color};margin-top:0'>{headline}</h2>"
+        f"<p><strong>Candidate:</strong> {app_obj.sender_name or app_obj.sender_email}</p>"
+        f"<p><strong>Pipeline:</strong> {app_obj.pipeline.name}</p>"
+        f"<p><strong>Delivery Status:</strong> {log.delivery_status}</p>"
+        f"<p style='margin-top:24px'><a href='{settings.FRONTEND_URL}' style='display:inline-block;padding:10px 18px;background:#0f172a;color:white;border-radius:8px;text-decoration:none'>Open Agentic Mail Dashboard</a></p>"
+        f"</div></body></html>"
+    )
+
+
+# ==========================================
+# BLOCK 3: PUBLIC 60-SECOND WEB Q&A FORM (TOKEN-SCOPED)
+# ==========================================
+
+@app.get("/qa/{qa_token}", response_model=QAFormPublicResponse)
+def get_public_qa_form(qa_token: str, db: Session = Depends(get_db)):
+    app_obj = db.query(models.Application).filter(models.Application.qa_form_token == qa_token).first()
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="Q&A link not found or expired")
+    already = app_obj.current_state not in {ApplicationState.BLOCK3_QA_SENT, ApplicationState.BLOCK2_PASSED}
+    return QAFormPublicResponse(
+        application_id=app_obj.id,
+        pipeline_name=app_obj.pipeline.name if app_obj.pipeline else "Screening",
+        sender_name=app_obj.sender_name,
+        current_state=app_obj.current_state,
+        already_submitted=already,
+        questions=app_obj.pipeline.block3_questions if app_obj.pipeline else [],
+    )
+
+
+@app.post("/qa/{qa_token}/submit")
+def submit_public_qa_form(
+    qa_token: str,
+    payload: QASubmissionRequest,
+    db: Session = Depends(get_db),
+):
+    app_obj = db.query(models.Application).filter(models.Application.qa_form_token == qa_token).first()
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="Q&A link not found")
+    if app_obj.current_state not in {ApplicationState.BLOCK3_QA_SENT, ApplicationState.BLOCK2_PASSED}:
+        raise HTTPException(status_code=400, detail=f"Q&A already completed (current state: {app_obj.current_state})")
+
+    res = pipeline_engine.evaluate_and_advance_qa(
+        db=db,
+        pipeline=app_obj.pipeline,
+        application=app_obj,
+        answers=payload.answers,
+        record_web_message=True,
+    )
+    db.commit()
+    return {
+        "message": "Thank you! Your responses have been received and evaluated.",
+        "application_id": app_obj.id,
+        "current_state": app_obj.current_state,
+        "details": res,
+    }
+
+
+# ==========================================
+# AUDIT LOGS, ANALYTICS, DIGEST & GDPR (PROTECTED)
+# ==========================================
+
+@app.get("/audit-logs", response_model=list[ApprovalLogResponse])
+def list_audit_logs(
+    limit: int = Query(default=100, le=500),
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    logs = (
+        db.query(models.ApprovalLog)
+        .order_by(models.ApprovalLog.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return [ApprovalLogResponse.model_validate(l) for l in logs]
+
+
+@app.get("/analytics/summary")
+def get_analytics_summary(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    apps = db.query(models.Application).all()
+    total = len(apps)
+    by_state: dict[str, int] = {}
+    for a in apps:
+        by_state[a.current_state] = by_state.get(a.current_state, 0) + 1
+
+    awaiting = by_state.get(ApplicationState.AWAITING_HUMAN_APPROVAL, 0)
+    in_progress = sum(by_state.get(s, 0) for s in ApplicationState.IN_PROGRESS_STATES)
+    borderline = by_state.get(ApplicationState.BLOCK2_BORDERLINE, 0)
+    screened_out = sum(by_state.get(s, 0) for s in ApplicationState.SCREENED_OUT_STATES)
+    approved = by_state.get(ApplicationState.APPROVED_AND_SENT, 0)
+    injection_flags = sum(1 for a in apps if a.prompt_injection_flagged)
+    shadow_messages = db.query(models.Message).filter(models.Message.direction == "shadow_outbound").count()
+    outbound_messages = db.query(models.Message).filter(models.Message.direction == "outbound").count()
+
+    scores = [a.overall_score for a in apps if a.overall_score is not None]
+    avg_score = round(sum(scores) / len(scores), 1) if scores else 0
+
+    return {
+        "total_applications": total,
+        "counts": {
+            "awaiting_approval": awaiting,
+            "in_progress": in_progress,
+            "borderline": borderline,
+            "screened_out": screened_out,
+            "approved_and_sent": approved,
+        },
+        "by_state": by_state,
+        "average_score": avg_score,
+        "prompt_injections_blocked": injection_flags,
+        "shadow_mode_drafts": shadow_messages,
+        "live_emails_sent": outbound_messages,
+        "time_saved_hours": round(total * 0.25, 1),
+    }
+
+
+@app.get("/digest/preview")
+def preview_daily_email_digest(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    ready_apps = (
+        db.query(models.Application)
+        .filter(models.Application.current_state == ApplicationState.AWAITING_HUMAN_APPROVAL)
+        .order_by(models.Application.overall_score.desc())
+        .all()
+    )
+    items = []
+    for a in ready_apps:
+        links = mailer_service.build_one_click_links(a.id)
+        items.append(
+            {
+                "application_id": a.id,
+                "sender_name": a.sender_name or a.sender_email,
+                "sender_email": a.sender_email,
+                "pipeline_name": a.pipeline.name if a.pipeline else "",
+                "overall_score": a.overall_score,
+                "evidence_highlights": (a.screening.evidence_highlights if a.screening else []) or [],
+                "approve_url": links["approve_url"],
+                "reject_url": links["reject_url"],
+            }
+        )
+    return {
+        "subject": f"Agentic Mail Daily Digest: {len(items)} qualified candidate(s) waiting for your 1-click approval",
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.post("/compliance/gdpr-cleanup")
+def trigger_gdpr_cleanup(
+    force_all_rejected: bool = Query(default=False),
+    _admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    return pipeline_engine.run_gdpr_retention_cleanup(db, force_all_rejected=force_all_rejected)
+
+
+@app.post("/demo/seed")
+def seed_demo_workspace(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    existing_pipelines = db.query(models.Pipeline).count()
+    if existing_pipelines == 0:
+        hiring_tpl = GATE_TEMPLATES[0]["payload"]
+        client_tpl = GATE_TEMPLATES[1]["payload"]
+        hiring_p = models.Pipeline(**hiring_tpl)
+        client_p = models.Pipeline(**client_tpl)
+        db.add_all([hiring_p, client_p])
+        db.commit()
+        db.refresh(hiring_p)
+        db.refresh(client_p)
+    else:
+        hiring_p = db.query(models.Pipeline).order_by(models.Pipeline.id.asc()).first()
+
+    if db.query(models.Application).count() > 0:
+        return {
+            "message": "Demo data already present",
+            "pipelines": db.query(models.Pipeline).count(),
+            "applications": db.query(models.Application).count(),
+        }
+
+    res1 = pipeline_engine.process_inbound_email(
+        db=db,
+        sender_name="Aarav Sharma",
+        sender_email="aarav.sharma@example.com",
+        recipient_email=hiring_p.intake_email,
+        subject="Application for Senior Frontend Developer — Aarav Sharma",
+        body="Hi team, excited to apply for the Senior Frontend Developer role. My resume is attached. Portfolio: https://github.com/aaravsharma",
+        attachments=[
+            {
+                "filename": "Aarav_Sharma_CV.txt",
+                "content_text": (
+                    "Aarav Sharma\nLocation: Kathmandu (GMT+5:45) / Remote\n"
+                    "Email: aarav.sharma@example.com | GitHub: https://github.com/aaravsharma\n\n"
+                    "SUMMARY\nSenior Frontend Engineer with 4.5 years of experience building React, Next.js, and TypeScript apps.\n\n"
+                    "EXPERIENCE\n"
+                    "- Lead Frontend Developer at FinTechCo (2022 - Present): Architected Next.js + TypeScript dashboard serving 120k users, integrating REST API and GraphQL endpoints with Tailwind CSS.\n"
+                    "- Software Engineer at CloudStart (Startup experience, 2020 - 2022): Built Node.js + React web platform and maintained an open-source portfolio of UI primitives.\n\n"
+                    "EDUCATION\nB.Sc. Computer Science, Tribhuvan University\n"
+                ),
+            }
+        ],
+        explicit_pipeline_id=hiring_p.id,
+    )
+    app1 = db.query(models.Application).filter(models.Application.id == res1["application_id"]).first()
+    if app1 and app1.current_state == ApplicationState.BLOCK3_QA_SENT:
+        pipeline_engine.evaluate_and_advance_qa(
+            db=db,
+            pipeline=hiring_p,
+            application=app1,
+            answers={
+                "q1": "Available immediately (2-week wrap-up max, can start within 14 days).",
+                "q2": "Target compensation is $72,000/year or $6,000/month full-time remote.",
+                "q3": "Led migration of our real-time trading table from client-side polling to Next.js App Router + React virtualization, cutting LCP from 4.1s to 1.2s and memory usage by 60%.",
+                "q4": "I love building practical AI workflow products that save founders real time every day, and your state-driven screening architecture aligns with how I engineer reliable systems.",
+            },
+            record_web_message=True,
+        )
+        db.commit()
+
+    pipeline_engine.process_inbound_email(
+        db=db,
+        sender_name="Maya Lin",
+        sender_email="maya.lin@example.com",
+        recipient_email=hiring_p.intake_email,
+        subject="Senior React Engineer Role — Maya Lin",
+        body="Hello! Attaching my CV for the React role.",
+        attachments=[
+            {
+                "filename": "Maya_Lin_Resume.txt",
+                "content_text": (
+                    "Maya Lin\nLocation: Singapore (GMT+8)\n"
+                    "EXPERIENCE\n"
+                    "3 years of experience building high-traffic SaaS interfaces in React, TypeScript, Next.js, and GraphQL REST API integrations.\n"
+                    "Startup experience leading frontend design systems using Tailwind and Node.js.\n"
+                    "EDUCATION\nB.Eng Software Engineering, NUS\n"
+                ),
+            }
+        ],
+        explicit_pipeline_id=hiring_p.id,
+    )
+
+    pipeline_engine.process_inbound_email(
+        db=db,
+        sender_name="Daniel Brooks",
+        sender_email="daniel.brooks@example.com",
+        recipient_email=hiring_p.intake_email,
+        subject="Applying for Senior Frontend Developer",
+        body="Hi, I saw your opening and have 5 years of React & TypeScript experience. Would love to chat!",
+        attachments=[],
+        explicit_pipeline_id=hiring_p.id,
+    )
+
+    pipeline_engine.process_inbound_email(
+        db=db,
+        sender_name="Priya Nair",
+        sender_email="priya.nair@example.com",
+        recipient_email=hiring_p.intake_email,
+        subject="Frontend Developer Application — Priya Nair",
+        body="Hi team, please find my CV attached.",
+        attachments=[
+            {
+                "filename": "Priya_Nair_CV.txt",
+                "content_text": (
+                    "Priya Nair\nLocation: Bengaluru (GMT+5:30)\n"
+                    "EXPERIENCE\n"
+                    "1.6 years experience as Frontend Developer building React and TypeScript web applications with Tailwind CSS.\n"
+                    "Startup experience shipping dashboards and component libraries.\n"
+                    "EDUCATION\nB.Tech Computer Science\n"
+                ),
+            }
+        ],
+        explicit_pipeline_id=hiring_p.id,
+    )
+
+    return {
+        "message": "Demo pipelines and sample applications created successfully!",
+        "pipelines": db.query(models.Pipeline).count(),
+        "applications": db.query(models.Application).count(),
+    }
+
+
+# ==========================================
+# LEGACY ENDPOINTS (PRESERVED + AUTH-PROTECTED)
+# ==========================================
+
+@app.post("/applicants", response_model=ApplicantResponse)
+def create_applicant(
+    applicant: ApplicantCreate,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    existing_applicant = db.query(models.Applicant).filter(models.Applicant.email == applicant.email).first()
+    if existing_applicant:
+        raise HTTPException(status_code=409, detail="Applicant with this email already exists")
+    new_applicant = models.Applicant(full_name=applicant.full_name, email=applicant.email)
+    db.add(new_applicant)
+    db.commit()
+    db.refresh(new_applicant)
+    return new_applicant
+
+
+@app.get("/applicants", response_model=list[ApplicantResponse])
+def get_applicants(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    return db.query(models.Applicant).order_by(models.Applicant.created_at.desc()).all()
+
+
+@app.get("/applicants/{applicant_id}", response_model=ApplicantResponse)
+def get_applicant(
+    applicant_id: int,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    applicant = db.query(models.Applicant).filter(models.Applicant.id == applicant_id).first()
+    if applicant is None:
+        raise HTTPException(status_code=404, detail="Applicant not found")
+    return applicant
+
+
+@app.patch("/applicants/{applicant_id}/status")
+def update_applicant_status(
+    applicant_id: int,
+    status: str,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    allowed_statuses = ["pending", "passed", "rejected", "under_review"]
+    if status not in allowed_statuses:
+        raise HTTPException(status_code=400, detail="Invalid status")
+    applicant = db.query(models.Applicant).filter(models.Applicant.id == applicant_id).first()
+    if applicant is None:
+        raise HTTPException(status_code=404, detail="Applicant not found")
+    applicant.status = status
+    db.commit()
+    db.refresh(applicant)
+    return {"message": "Applicant status updated successfully", "applicant_id": applicant.id, "status": applicant.status}
+
+
+@app.post("/applicants/{applicant_id}/resume")
+async def upload_resume(
+    applicant_id: int,
+    file: UploadFile = File(...),
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    applicant = db.query(models.Applicant).filter(models.Applicant.id == applicant_id).first()
+    if applicant is None:
+        raise HTTPException(status_code=404, detail="Applicant not found")
+    file_extension = Path(file.filename or "").suffix.lower()
+    if file_extension not in {".pdf", ".docx"}:
+        raise HTTPException(status_code=400, detail="Only PDF and DOCX files are allowed")
+    file_content = await file.read(MAX_FILE_SIZE + 1)
+    if len(file_content) > MAX_FILE_SIZE:
+        await file.close()
+        raise HTTPException(status_code=413, detail="File is too large")
+    if not file_content:
+        await file.close()
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    unique_filename = f"{uuid4().hex}{file_extension}"
+    file_path = UPLOAD_DIR / unique_filename
+    try:
+        file_path.write_bytes(file_content)
+        applicant.resume_path = str(file_path)
+        db.commit()
+        db.refresh(applicant)
+    except Exception:
+        db.rollback()
+        if file_path.exists():
+            file_path.unlink()
+        raise HTTPException(status_code=500, detail="Failed to save resume")
+    finally:
+        await file.close()
+    return {"message": "Resume uploaded successfully", "applicant_id": applicant.id, "filename": unique_filename, "resume_path": applicant.resume_path}
+
+
+@app.get("/applicants/{applicant_id}/resume/text")
+def extract_applicant_resume(
+    applicant_id: int,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    applicant = db.query(models.Applicant).filter(models.Applicant.id == applicant_id).first()
+    if applicant is None:
+        raise HTTPException(status_code=404, detail="Applicant not found")
+    if not applicant.resume_path:
+        raise HTTPException(status_code=404, detail="No resume uploaded for this applicant")
+    try:
+        extracted_text = extract_resume_text(applicant.resume_path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Resume file not found on server")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to extract resume text")
+    if not extracted_text:
+        raise HTTPException(status_code=422, detail="No readable text found in resume")
+    return {"applicant_id": applicant.id, "full_name": applicant.full_name, "extracted_text": extracted_text}
+
+
+@app.get("/applicants/{applicant_id}/profile")
+def extract_candidate_profile(
+    applicant_id: int,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    applicant = db.query(models.Applicant).filter(models.Applicant.id == applicant_id).first()
+    if applicant is None:
+        raise HTTPException(status_code=404, detail="Applicant not found")
+    if not applicant.resume_path:
+        raise HTTPException(status_code=404, detail="No resume uploaded for this applicant")
+    try:
+        resume_text = extract_resume_text(applicant.resume_path)
+        if not resume_text:
+            raise HTTPException(status_code=422, detail="No readable text found in resume")
+        candidate_profile = extract_candidate_details(resume_text)
+    except HTTPException:
+        raise
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Resume file not found on server")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to extract candidate information")
+    return {"applicant_id": applicant.id, "full_name": applicant.full_name, "profile": candidate_profile}
+
+
+@app.post("/criteria", response_model=ScreeningCriteriaResponse)
+def create_screening_criteria(
+    criteria: ScreeningCriteriaCreate,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    experience_days = experience_to_days(criteria.minimum_experience_value, criteria.minimum_experience_unit)
+    new_criteria = models.ScreeningCriteria(
+        job_title=criteria.job_title,
+        must_have_skills=criteria.must_have_skills,
+        nice_to_have_skills=criteria.nice_to_have_skills,
+        deal_breakers=criteria.deal_breakers,
+        minimum_experience_days=experience_days,
+        education_requirements=criteria.education_requirements,
+    )
+    db.add(new_criteria)
+    db.commit()
+    db.refresh(new_criteria)
+    return new_criteria
+
+
+@app.get("/criteria", response_model=list[ScreeningCriteriaResponse])
+def get_all_screening_criteria(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    return db.query(models.ScreeningCriteria).order_by(models.ScreeningCriteria.created_at.desc()).all()
+
+
+@app.get("/criteria/{criteria_id}", response_model=ScreeningCriteriaResponse)
+def get_screening_criteria(
+    criteria_id: int,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    criteria = db.query(models.ScreeningCriteria).filter(models.ScreeningCriteria.id == criteria_id).first()
+    if criteria is None:
+        raise HTTPException(status_code=404, detail="Screening criteria not found")
+    return criteria
+
+
+@app.put("/criteria/{criteria_id}", response_model=ScreeningCriteriaResponse)
+def update_screening_criteria(
+    criteria_id: int,
+    updated_criteria: ScreeningCriteriaCreate,
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    criteria = db.query(models.ScreeningCriteria).filter(models.ScreeningCriteria.id == criteria_id).first()
+    if criteria is None:
+        raise HTTPException(status_code=404, detail="Screening criteria not found")
+    experience_days = experience_to_days(updated_criteria.minimum_experience_value, updated_criteria.minimum_experience_unit)
+    criteria.job_title = updated_criteria.job_title
+    criteria.must_have_skills = updated_criteria.must_have_skills
+    criteria.nice_to_have_skills = updated_criteria.nice_to_have_skills
+    criteria.deal_breakers = updated_criteria.deal_breakers
+    criteria.minimum_experience_days = experience_days
+    criteria.education_requirements = updated_criteria.education_requirements
+    db.commit()
+    db.refresh(criteria)
+    return criteria

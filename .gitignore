@@ -1,0 +1,40 @@
+# Environment variables & secrets (NEVER commit!)
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# Python virtualenvs & caches
+backend/venv/
+backend/.venv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Uploaded private CVs / documents (NEVER commit candidate PII!)
+backend/uploads/
+uploads/
+
+# Next.js / Node
+frontend/node_modules/
+node_modules/
+frontend/.next/
+.next/
+frontend/out/
+*.tsbuildinfo
+
+# OS / IDE / Logs
+.DS_Store
+Thumbs.db
+*.log
+*.db
+*.sqlite
+*.sqlite3
