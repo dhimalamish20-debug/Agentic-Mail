@@ -89,6 +89,7 @@ APP_STARTED_AT = time.monotonic()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_database()
+    settings.load_persisted_db_settings()
     if settings.IMAP_ENABLED:
         imap_worker.imap_worker.start(only_new_from_now=True)
     yield

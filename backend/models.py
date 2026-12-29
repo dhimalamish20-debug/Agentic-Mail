@@ -342,3 +342,15 @@ class TeamInvite(Base):
     used = Column(Boolean, nullable=False, default=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+# ==========================================
+# ENCRYPTED PERSISTENT SETTINGS (SURVIVES RENDER RESTARTS)
+# ==========================================
+
+class SystemSetting(Base):
+    __tablename__ = "system_settings"
+
+    key = Column(String(120), primary_key=True)
+    value_encrypted = Column(Text, nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

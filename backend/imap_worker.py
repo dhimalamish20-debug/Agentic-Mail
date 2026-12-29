@@ -23,7 +23,7 @@ import socket
 import ssl
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.utils import parseaddr
 from typing import Any
@@ -330,7 +330,8 @@ class ImapInboxWorker:
         processed_now = 0
         ignored_now = 0
         batch_events: list[dict[str, Any]] = []
-        today_imap = datetime.now().strftime("%d-%b-%Y")
+        # Look back 1 day in UTC so timezone offsets (e.g. UTC+5:45) never miss emails sent around midnight
+        since_imap = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
 
         try:
             with imaplib.IMAP4_SSL(settings.IMAP_HOST, settings.IMAP_PORT, timeout=20) as imap:
@@ -340,8 +341,8 @@ class ImapInboxWorker:
                 self.last_error = None
                 self.last_poll_at = datetime.now(timezone.utc).isoformat()
 
-                # Safety filter: only UNSEEN emails from today onward
-                typ, data = imap.uid("SEARCH", None, f'(UNSEEN SINCE "{today_imap}")')
+                # Safety filter: only UNSEEN emails from the last ~24-48h window
+                typ, data = imap.uid("SEARCH", None, f'(UNSEEN SINCE "{since_imap}")')
                 if typ != "OK" or not data or not data[0]:
                     return {"status": "ok", "processed": 0, "ignored": 0, "events": []}
 

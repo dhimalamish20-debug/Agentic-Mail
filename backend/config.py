@@ -1,10 +1,85 @@
+import base64
+import hashlib
+import hmac
+import logging
 import os
+import secrets
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from dotenv import load_dotenv
 
+logger = logging.getLogger("agentic_mail.config")
+
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE_PATH = BASE_DIR / ".env"
+
+PERSISTABLE_SETTING_KEYS = {
+    "LLM_PROVIDER",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "SLACK_WEBHOOK_URL",
+    "WEBHOOK_SECRET",
+    "IMAP_ENABLED",
+    "IMAP_HOST",
+    "IMAP_PORT",
+    "IMAP_USER",
+    "IMAP_PASSWORD",
+    "IMAP_POLL_SECONDS",
+    "EMAIL_PROVIDER",
+    "SMTP_HOST",
+    "SMTP_PORT",
+    "SMTP_USER",
+    "SMTP_PASSWORD",
+    "SMTP_USE_TLS",
+    "EMAIL_FROM_ADDRESS",
+    "EMAIL_FROM_NAME",
+    "INBOUND_DOMAIN",
+    "RESEND_API_KEY",
+    "POSTMARK_API_KEY",
+}
+
+
+def _derive_stream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_setting_value(plaintext: str, secret_key: str) -> str:
+    """Authenticated encryption (SHA-256 stream + Encrypt-then-MAC HMAC-SHA256) with random nonce."""
+    enc_key = hashlib.sha256(f"enc:{secret_key}".encode("utf-8")).digest()
+    mac_key = hashlib.sha256(f"mac:{secret_key}".encode("utf-8")).digest()
+    nonce = secrets.token_bytes(16)
+    pt_bytes = plaintext.encode("utf-8")
+    stream = _derive_stream(enc_key, nonce, len(pt_bytes))
+    ct_bytes = bytes(a ^ b for a, b in zip(pt_bytes, stream))
+    tag = hmac.new(mac_key, nonce + ct_bytes, hashlib.sha256).digest()
+    blob = base64.urlsafe_b64encode(nonce + tag + ct_bytes).decode("ascii")
+    return f"v1:{blob}"
+
+
+def decrypt_setting_value(stored: str, secret_key: str) -> str | None:
+    try:
+        if not stored.startswith("v1:"):
+            return None
+        raw = base64.urlsafe_b64decode(stored[3:].encode("ascii"))
+        if len(raw) < 48:
+            return None
+        nonce, tag, ct_bytes = raw[:16], raw[16:48], raw[48:]
+        enc_key = hashlib.sha256(f"enc:{secret_key}".encode("utf-8")).digest()
+        mac_key = hashlib.sha256(f"mac:{secret_key}".encode("utf-8")).digest()
+        expected_tag = hmac.new(mac_key, nonce + ct_bytes, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected_tag):
+            return None
+        stream = _derive_stream(enc_key, nonce, len(ct_bytes))
+        pt_bytes = bytes(a ^ b for a, b in zip(ct_bytes, stream))
+        return pt_bytes.decode("utf-8")
+    except Exception:
+        return None
 
 INSECURE_SECRET_PLACEHOLDERS = {
     "",
@@ -242,13 +317,35 @@ class Settings:
 
     def save_env_updates(self, updates: dict[str, str]) -> None:
         """
-        Applies runtime updates to os.environ immediately and persists to backend/.env
-        in local development (never allowing .env to overwrite production Render env vars on boot).
+        Applies runtime updates to os.environ immediately, persists encrypted values into PostgreSQL
+        (so UI-configured Gmail/Resend/Gemini settings survive Render restarts), and updates local .env in dev.
         """
         for key, val in updates.items():
             os.environ[key] = val
 
-        # Persist to .env for local dev convenience; in cloud containers remind admins to also set Render env vars
+        # Persist encrypted copy in PostgreSQL (best-effort)
+        try:
+            from database import SessionLocal
+            import models
+
+            db = SessionLocal()
+            try:
+                for key, val in updates.items():
+                    if key not in PERSISTABLE_SETTING_KEYS:
+                        continue
+                    encrypted = encrypt_setting_value(val, self.APP_SECRET_KEY)
+                    row = db.query(models.SystemSetting).filter(models.SystemSetting.key == key).first()
+                    if row:
+                        row.value_encrypted = encrypted
+                    else:
+                        db.add(models.SystemSetting(key=key, value_encrypted=encrypted))
+                db.commit()
+            finally:
+                db.close()
+        except Exception as exc:
+            logger.warning("Could not persist settings to database: %s", type(exc).__name__)
+
+        # Persist to .env for local dev convenience
         if not self.IS_PRODUCTION:
             existing_lines: list[str] = []
             if ENV_FILE_PATH.exists():
@@ -273,6 +370,37 @@ class Settings:
             ENV_FILE_PATH.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
         self.reload()
+
+    def load_persisted_db_settings(self) -> int:
+        """
+        Restores encrypted UI-configured settings from PostgreSQL on startup
+        for any key not already explicitly set in Render/OS environment variables.
+        """
+        loaded = 0
+        try:
+            from database import SessionLocal
+            import models
+
+            db = SessionLocal()
+            try:
+                rows = db.query(models.SystemSetting).all()
+                for row in rows:
+                    if row.key not in PERSISTABLE_SETTING_KEYS:
+                        continue
+                    if os.getenv(row.key, "").strip():
+                        # Explicit Render/OS environment variables always take precedence
+                        continue
+                    val = decrypt_setting_value(row.value_encrypted, self.APP_SECRET_KEY)
+                    if val is not None:
+                        os.environ[row.key] = val
+                        loaded += 1
+            finally:
+                db.close()
+        except Exception as exc:
+            logger.warning("Could not restore persisted settings from database: %s", type(exc).__name__)
+        if loaded > 0:
+            self.reload()
+        return loaded
 
 
 settings = Settings()
