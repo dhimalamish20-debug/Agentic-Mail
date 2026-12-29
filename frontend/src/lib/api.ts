@@ -65,6 +65,7 @@ export interface SecuritySettings {
   active_llm_provider: string;
   gemini_configured: boolean;
   openai_configured: boolean;
+  brevo_configured?: boolean;
   resend_configured?: boolean;
   active_email_provider?: string;
   email_from_address?: string;
@@ -386,6 +387,7 @@ export const api = {
     llm_provider: "auto" | "gemini" | "openai" | "local";
     gemini_api_key?: string;
     openai_api_key?: string;
+    brevo_api_key?: string;
     resend_api_key?: string;
     email_from_address?: string;
     slack_webhook_url?: string;

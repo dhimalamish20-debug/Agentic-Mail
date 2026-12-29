@@ -520,6 +520,7 @@ def get_security_settings(_admin: models.User = Depends(auth.require_admin)):
         "active_llm_provider": settings.active_llm_provider(),
         "gemini_configured": bool(settings.GEMINI_API_KEY),
         "openai_configured": bool(settings.OPENAI_API_KEY),
+        "brevo_configured": bool(settings.BREVO_API_KEY),
         "resend_configured": bool(settings.RESEND_API_KEY),
         "active_email_provider": settings.active_email_provider(),
         "email_from_address": settings.EMAIL_FROM_ADDRESS,
@@ -539,9 +540,13 @@ def update_ai_and_security_settings(
         updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
     if payload.openai_api_key is not None and payload.openai_api_key.strip():
         updates["OPENAI_API_KEY"] = payload.openai_api_key.strip()
+    if payload.brevo_api_key is not None and payload.brevo_api_key.strip():
+        updates["BREVO_API_KEY"] = payload.brevo_api_key.strip()
+        updates["EMAIL_PROVIDER"] = "brevo"
     if payload.resend_api_key is not None and payload.resend_api_key.strip():
         updates["RESEND_API_KEY"] = payload.resend_api_key.strip()
-        updates["EMAIL_PROVIDER"] = "resend"
+        if not payload.brevo_api_key:
+            updates["EMAIL_PROVIDER"] = "resend"
     if payload.email_from_address is not None and payload.email_from_address.strip():
         updates["EMAIL_FROM_ADDRESS"] = payload.email_from_address.strip()
     if payload.slack_webhook_url is not None:
@@ -556,6 +561,7 @@ def update_ai_and_security_settings(
         "active_email_provider": settings.active_email_provider(),
         "gemini_configured": bool(settings.GEMINI_API_KEY),
         "openai_configured": bool(settings.OPENAI_API_KEY),
+        "brevo_configured": bool(settings.BREVO_API_KEY),
         "resend_configured": bool(settings.RESEND_API_KEY),
         "webhook_secret": settings.WEBHOOK_SECRET,
     }
@@ -631,12 +637,16 @@ def configure_live_mailbox(
     if check["smtp_ok"]:
         env_updates["EMAIL_PROVIDER"] = "smtp"
         env_updates["EMAIL_FROM_ADDRESS"] = email_user
+    elif settings.BREVO_API_KEY:
+        env_updates["EMAIL_PROVIDER"] = "brevo"
+        env_updates["EMAIL_FROM_ADDRESS"] = email_user
     elif settings.RESEND_API_KEY:
         env_updates["EMAIL_PROVIDER"] = "resend"
     elif settings.POSTMARK_API_KEY:
         env_updates["EMAIL_PROVIDER"] = "postmark"
     else:
         env_updates["EMAIL_PROVIDER"] = "auto"
+        env_updates["EMAIL_FROM_ADDRESS"] = email_user
 
     settings.save_env_updates(env_updates)
 

@@ -34,6 +34,7 @@ export function TeamSecurityPanel({ currentUser, onUpdated }: Props) {
   const [llmProvider, setLlmProvider] = useState<"auto" | "gemini" | "openai" | "local">("auto");
   const [geminiKey, setGeminiKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
+  const [brevoKey, setBrevoKey] = useState("");
   const [resendKey, setResendKey] = useState("");
   const [emailFrom, setEmailFrom] = useState("");
   const [slackWebhook, setSlackWebhook] = useState("");
@@ -102,6 +103,7 @@ export function TeamSecurityPanel({ currentUser, onUpdated }: Props) {
         llm_provider: llmProvider,
         gemini_api_key: geminiKey || undefined,
         openai_api_key: openaiKey || undefined,
+        brevo_api_key: brevoKey || undefined,
         resend_api_key: resendKey || undefined,
         email_from_address: emailFrom || undefined,
         slack_webhook_url: slackWebhook || undefined,
@@ -109,6 +111,7 @@ export function TeamSecurityPanel({ currentUser, onUpdated }: Props) {
       });
       setGeminiKey("");
       setOpenaiKey("");
+      setBrevoKey("");
       setResendKey("");
       setFeedback({ type: "success", text: res.message });
       await refresh();
@@ -312,7 +315,23 @@ export function TeamSecurityPanel({ currentUser, onUpdated }: Props) {
 
               <div>
                 <label className="flex items-center justify-between font-semibold text-slate-700">
-                  <span>Resend API Key (HTTPS Outbound Mail — works on Render Free Tier)</span>
+                  <span>Brevo API Key (Best for Gmail on Render — 300 free emails/day, no domain needed)</span>
+                  <span className={secSettings?.brevo_configured ? "text-emerald-600" : "text-slate-400"}>
+                    {secSettings?.brevo_configured ? "✓ Key Saved" : "Not set"}
+                  </span>
+                </label>
+                <input
+                  type="password"
+                  value={brevoKey}
+                  onChange={(e) => setBrevoKey(e.target.value)}
+                  placeholder="xkeysib-... (free at brevo.com — sends from your verified Gmail over HTTPS)"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="flex items-center justify-between font-semibold text-slate-700">
+                  <span>Resend API Key (Optional — best when you have a custom domain)</span>
                   <span className={secSettings?.resend_configured ? "text-emerald-600" : "text-slate-400"}>
                     {secSettings?.resend_configured ? "✓ Key Saved" : "Not set"}
                   </span>

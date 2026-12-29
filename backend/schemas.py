@@ -338,6 +338,7 @@ class AISettingsUpdateRequest(BaseModel):
     llm_provider: Literal["auto", "gemini", "openai", "local"] = "auto"
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
+    brevo_api_key: str | None = None
     resend_api_key: str | None = None
     email_from_address: str | None = None
     slack_webhook_url: str | None = None

@@ -664,6 +664,11 @@ export function ApplicationDrawer({ applicationId, onClose, onUpdated }: Props) 
                           {m.reply_to ? ` • Reply-To: ${m.reply_to}` : ""}
                         </p>
                         {m.subject && <p className="mt-1.5 font-semibold text-slate-900">{m.subject}</p>}
+                        {Boolean(m.headers_json?.["X-Delivery-Error"]) && (
+                          <p className="mt-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700">
+                            Delivery error: {String(m.headers_json["X-Delivery-Error"])}
+                          </p>
+                        )}
                         <pre className="mt-2 whitespace-pre-wrap font-sans leading-relaxed text-slate-700">
                           {m.raw_body}
                         </pre>

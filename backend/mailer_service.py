@@ -14,10 +14,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import smtplib
 import socket
 import ssl
 import time
+import urllib.error
 import urllib.request
 from email.message import EmailMessage
 from typing import Any
@@ -135,13 +137,43 @@ def _dispatch_external_email(
     rfc_message_id: str,
 ) -> str:
     provider = settings.active_email_provider()
+    clean_subject = re.sub(r"\s+", " ", subject or "").strip()
+
+    if provider == "brevo":
+        # Brevo HTTPS API (port 443 — never blocked on Render Free Tier; works with any verified Gmail address!)
+        headers: dict[str, str] = {"Message-ID": rfc_message_id}
+        if in_reply_to:
+            headers["In-Reply-To"] = in_reply_to
+            headers["References"] = in_reply_to
+        payload: dict[str, Any] = {
+            "sender": {"name": settings.EMAIL_FROM_NAME, "email": settings.EMAIL_FROM_ADDRESS},
+            "to": [{"email": to_email}],
+            "replyTo": {"email": reply_to},
+            "subject": clean_subject,
+            "textContent": body,
+            "headers": headers,
+        }
+        req = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "api-key": settings.BREVO_API_KEY,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if 200 <= resp.status < 300:
+                return "brevo_sent"
+        raise RuntimeError(f"Brevo returned unexpected status")
 
     if provider == "resend":
-        payload: dict[str, Any] = {
+        payload = {
             "from": f"{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM_ADDRESS}>",
             "to": [to_email],
             "reply_to": reply_to,
-            "subject": subject,
+            "subject": clean_subject,
             "text": body,
             "headers": {"Message-ID": rfc_message_id},
         }
@@ -160,20 +192,20 @@ def _dispatch_external_email(
         with urllib.request.urlopen(req, timeout=15) as resp:
             if 200 <= resp.status < 300:
                 return "resend_sent"
-        return "failed"
+        raise RuntimeError("Resend returned unexpected status")
 
     if provider == "postmark":
-        headers = [{"Name": "Message-ID", "Value": rfc_message_id}]
+        pm_headers = [{"Name": "Message-ID", "Value": rfc_message_id}]
         if in_reply_to:
-            headers.append({"Name": "In-Reply-To", "Value": in_reply_to})
-            headers.append({"Name": "References", "Value": in_reply_to})
+            pm_headers.append({"Name": "In-Reply-To", "Value": in_reply_to})
+            pm_headers.append({"Name": "References", "Value": in_reply_to})
         payload = {
             "From": f"{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM_ADDRESS}>",
             "To": to_email,
             "ReplyTo": reply_to,
-            "Subject": subject,
+            "Subject": clean_subject,
             "TextBody": body,
-            "Headers": headers,
+            "Headers": pm_headers,
         }
         req = urllib.request.Request(
             "https://api.postmarkapp.com/email",
@@ -188,14 +220,14 @@ def _dispatch_external_email(
         with urllib.request.urlopen(req, timeout=15) as resp:
             if 200 <= resp.status < 300:
                 return "postmark_sent"
-        return "failed"
+        raise RuntimeError("Postmark returned unexpected status")
 
     if provider == "smtp":
         msg = EmailMessage()
         msg["From"] = f"{settings.EMAIL_FROM_NAME} <{settings.EMAIL_FROM_ADDRESS}>"
         msg["To"] = to_email
         msg["Reply-To"] = reply_to
-        msg["Subject"] = subject
+        msg["Subject"] = clean_subject
         msg["Message-ID"] = rfc_message_id
         if in_reply_to:
             msg["In-Reply-To"] = in_reply_to
@@ -315,21 +347,40 @@ def send_application_email(
         db.flush()
         return msg
 
+    clean_subject = re.sub(r"\s+", " ", subject or "").strip()
+
     # Live send (or simulated local transport)
+    delivery_error: str | None = None
     try:
         delivery_status = _dispatch_external_email(
             to_email=application.sender_email,
-            subject=subject,
+            subject=clean_subject,
             body=full_body,
             reply_to=reply_to,
             in_reply_to=in_reply_to,
             rfc_message_id=rfc_message_id,
         )
-    except Exception:
+    except urllib.error.HTTPError as exc:
         delivery_status = "failed"
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:260]
+        except Exception:
+            err_body = str(exc)
+        delivery_error = f"HTTP {exc.code}: {err_body}"
+    except Exception as exc:
+        delivery_status = "failed"
+        delivery_error = f"{type(exc).__name__}: {str(exc)[:260]}"
 
     if is_automated_ai:
         application.ai_outbound_count += 1
+
+    msg_headers = {
+        "Reply-To": reply_to,
+        "Auto-Submitted": "auto-replied" if is_automated_ai else "no",
+        "X-Email-Provider": settings.active_email_provider(),
+    }
+    if delivery_error:
+        msg_headers["X-Delivery-Error"] = delivery_error
 
     msg = models.Message(
         application_id=application.id,
@@ -338,11 +389,11 @@ def send_application_email(
         sender=pipeline.intake_email or settings.EMAIL_FROM_ADDRESS,
         recipient=application.sender_email,
         reply_to=reply_to,
-        subject=subject,
+        subject=clean_subject,
         raw_body=full_body,
         rfc_message_id=rfc_message_id,
         in_reply_to=in_reply_to,
-        headers_json={"Reply-To": reply_to, "Auto-Submitted": "auto-replied" if is_automated_ai else "no"},
+        headers_json=msg_headers,
         attachments_json=[],
         delivery_status=delivery_status,
     )

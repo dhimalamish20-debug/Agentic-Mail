@@ -83,7 +83,8 @@ def _decode_mime_header(value: str | None) -> str:
             decoded.append(chunk.decode(charset or "utf-8", errors="replace"))
         else:
             decoded.append(str(chunk))
-    return "".join(decoded).strip()
+    # Collapse RFC2822 folded header newlines (\r\n) and excess whitespace into single spaces
+    return re.sub(r"\s+", " ", "".join(decoded)).strip()
 
 
 def _strip_html(html: str) -> str:

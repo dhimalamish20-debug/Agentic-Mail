@@ -36,6 +36,7 @@ PERSISTABLE_SETTING_KEYS = {
     "INBOUND_DOMAIN",
     "RESEND_API_KEY",
     "POSTMARK_API_KEY",
+    "BREVO_API_KEY",
 }
 
 
@@ -250,6 +251,7 @@ class Settings:
 
         # Outbound Email Delivery
         self.EMAIL_PROVIDER: str = os.getenv("EMAIL_PROVIDER", "auto").strip().lower()
+        self.BREVO_API_KEY: str = os.getenv("BREVO_API_KEY", "").strip()
         self.RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()
         self.POSTMARK_API_KEY: str = os.getenv("POSTMARK_API_KEY", "").strip()
 
@@ -299,7 +301,9 @@ class Settings:
         return "local"
 
     def active_email_provider(self) -> str:
-        if self.EMAIL_PROVIDER in {"resend", "postmark", "smtp", "simulated"}:
+        if self.EMAIL_PROVIDER in {"brevo", "resend", "postmark", "smtp", "simulated"}:
+            if self.EMAIL_PROVIDER == "brevo" and not self.BREVO_API_KEY:
+                return "simulated"
             if self.EMAIL_PROVIDER == "resend" and not self.RESEND_API_KEY:
                 return "simulated"
             if self.EMAIL_PROVIDER == "postmark" and not self.POSTMARK_API_KEY:
@@ -307,6 +311,8 @@ class Settings:
             if self.EMAIL_PROVIDER == "smtp" and not self.SMTP_HOST:
                 return "simulated"
             return self.EMAIL_PROVIDER
+        if self.BREVO_API_KEY:
+            return "brevo"
         if self.RESEND_API_KEY:
             return "resend"
         if self.POSTMARK_API_KEY:

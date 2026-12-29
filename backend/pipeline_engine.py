@@ -47,7 +47,12 @@ AUTO_SENDER_PATTERNS = [
     r"^postmaster@",
     r"^notifications?@",
     r"^newsletter@",
+    r"^remind(er)?@",
+    r"^marketing@",
+    r"^promo(tions)?@",
+    r"^offers?@",
     r"^bounce",
+    r"@.*(alibaba|aliexpress|temu|mailchimp|sendgrid\.net)",
 ]
 
 AUTO_SUBJECT_PATTERNS = [
