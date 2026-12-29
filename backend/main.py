@@ -495,6 +495,9 @@ def get_security_settings(_admin: models.User = Depends(auth.require_admin)):
         "active_llm_provider": settings.active_llm_provider(),
         "gemini_configured": bool(settings.GEMINI_API_KEY),
         "openai_configured": bool(settings.OPENAI_API_KEY),
+        "resend_configured": bool(settings.RESEND_API_KEY),
+        "active_email_provider": settings.active_email_provider(),
+        "email_from_address": settings.EMAIL_FROM_ADDRESS,
         "slack_configured": bool(settings.SLACK_WEBHOOK_URL),
         "webhook_secret": settings.WEBHOOK_SECRET,
         "webhook_header_name": "X-Webhook-Secret",
@@ -511,6 +514,11 @@ def update_ai_and_security_settings(
         updates["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
     if payload.openai_api_key is not None and payload.openai_api_key.strip():
         updates["OPENAI_API_KEY"] = payload.openai_api_key.strip()
+    if payload.resend_api_key is not None and payload.resend_api_key.strip():
+        updates["RESEND_API_KEY"] = payload.resend_api_key.strip()
+        updates["EMAIL_PROVIDER"] = "resend"
+    if payload.email_from_address is not None and payload.email_from_address.strip():
+        updates["EMAIL_FROM_ADDRESS"] = payload.email_from_address.strip()
     if payload.slack_webhook_url is not None:
         updates["SLACK_WEBHOOK_URL"] = payload.slack_webhook_url.strip()
     if payload.rotate_webhook_secret:
@@ -518,10 +526,12 @@ def update_ai_and_security_settings(
 
     settings.save_env_updates(updates)
     return {
-        "message": f"Settings saved! Active AI provider: {settings.active_llm_provider().upper()}",
+        "message": f"Settings saved! Active AI: {settings.active_llm_provider().upper()} • Active Mail: {settings.active_email_provider().upper()}",
         "active_llm_provider": settings.active_llm_provider(),
+        "active_email_provider": settings.active_email_provider(),
         "gemini_configured": bool(settings.GEMINI_API_KEY),
         "openai_configured": bool(settings.OPENAI_API_KEY),
+        "resend_configured": bool(settings.RESEND_API_KEY),
         "webhook_secret": settings.WEBHOOK_SECRET,
     }
 
@@ -569,33 +579,41 @@ def configure_live_mailbox(
         app_password=app_password,
         smtp_use_tls=True,
     )
-    if not check["ok"]:
+    if not check["imap_ok"]:
         raise HTTPException(
             status_code=400,
-            detail=" | ".join(check["errors"]) or "Could not authenticate with mailbox",
+            detail=" | ".join(check["errors"]) or "Could not authenticate with IMAP mailbox",
         )
 
     domain = email_user.split("@")[1] if "@" in email_user else "agenticmail.local"
     imap_worker.imap_worker.stop()
-    settings.save_env_updates(
-        {
-            "IMAP_ENABLED": "true",
-            "IMAP_HOST": imap_host,
-            "IMAP_PORT": str(imap_port),
-            "IMAP_USER": email_user,
-            "IMAP_PASSWORD": app_password,
-            "IMAP_POLL_SECONDS": str(payload.poll_seconds),
-            "EMAIL_PROVIDER": "smtp",
-            "SMTP_HOST": smtp_host,
-            "SMTP_PORT": str(smtp_port),
-            "SMTP_USER": email_user,
-            "SMTP_PASSWORD": app_password,
-            "SMTP_USE_TLS": "true",
-            "EMAIL_FROM_ADDRESS": email_user,
-            "EMAIL_FROM_NAME": payload.from_name.strip() or "Agentic Mail Assistant",
-            "INBOUND_DOMAIN": domain,
-        }
-    )
+    env_updates: dict[str, str] = {
+        "IMAP_ENABLED": "true",
+        "IMAP_HOST": imap_host,
+        "IMAP_PORT": str(imap_port),
+        "IMAP_USER": email_user,
+        "IMAP_PASSWORD": app_password,
+        "IMAP_POLL_SECONDS": str(payload.poll_seconds),
+        "SMTP_HOST": smtp_host,
+        "SMTP_PORT": str(smtp_port),
+        "SMTP_USER": email_user,
+        "SMTP_PASSWORD": app_password,
+        "SMTP_USE_TLS": "true",
+        "EMAIL_FROM_NAME": payload.from_name.strip() or "Agentic Mail Assistant",
+        "INBOUND_DOMAIN": domain,
+    }
+
+    if check["smtp_ok"]:
+        env_updates["EMAIL_PROVIDER"] = "smtp"
+        env_updates["EMAIL_FROM_ADDRESS"] = email_user
+    elif settings.RESEND_API_KEY:
+        env_updates["EMAIL_PROVIDER"] = "resend"
+    elif settings.POSTMARK_API_KEY:
+        env_updates["EMAIL_PROVIDER"] = "postmark"
+    else:
+        env_updates["EMAIL_PROVIDER"] = "auto"
+
+    settings.save_env_updates(env_updates)
 
     updated_pipelines = 0
     if payload.update_pipelines_intake_email:
@@ -606,8 +624,20 @@ def configure_live_mailbox(
         db.commit()
 
     imap_worker.imap_worker.start(only_new_from_now=payload.only_new_from_now)
+    if check["smtp_ok"]:
+        msg = f"Connected to {email_user} (IMAP + SMTP)! Automated inbox sync is now live (checking every {payload.poll_seconds}s)."
+    else:
+        outbound_note = (
+            f"Using {settings.active_email_provider().upper()} HTTPS API for outbound replies."
+            if settings.active_email_provider() in {"resend", "postmark"}
+            else "Note: Your cloud host (Render Free Tier) blocks outbound SMTP ports 465/587. Add a free Resend API Key in Team & Security (uses HTTPS port 443) to send real outbound replies."
+        )
+        msg = f"IMAP Inbox connected to {email_user} (receiving emails every {payload.poll_seconds}s)! {outbound_note}"
+
     return {
-        "message": f"Connected to {email_user}! Automated inbox sync is now live (checking every {payload.poll_seconds}s).",
+        "message": msg,
+        "imap_ok": check["imap_ok"],
+        "smtp_ok": check["smtp_ok"],
         "updated_pipelines": updated_pipelines,
         "status": imap_worker.imap_worker.get_status(),
     }

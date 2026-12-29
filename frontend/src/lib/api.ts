@@ -65,6 +65,9 @@ export interface SecuritySettings {
   active_llm_provider: string;
   gemini_configured: boolean;
   openai_configured: boolean;
+  resend_configured?: boolean;
+  active_email_provider?: string;
+  email_from_address?: string;
   slack_configured: boolean;
   webhook_secret: string;
   webhook_header_name: string;
@@ -383,6 +386,8 @@ export const api = {
     llm_provider: "auto" | "gemini" | "openai" | "local";
     gemini_api_key?: string;
     openai_api_key?: string;
+    resend_api_key?: string;
+    email_from_address?: string;
     slack_webhook_url?: string;
     rotate_webhook_secret?: boolean;
   }) =>

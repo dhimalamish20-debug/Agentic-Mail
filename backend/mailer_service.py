@@ -15,6 +15,8 @@ import hashlib
 import hmac
 import json
 import smtplib
+import socket
+import ssl
 import time
 import urllib.request
 from email.message import EmailMessage
@@ -25,6 +27,42 @@ from sqlalchemy.orm import Session
 
 import models
 from config import settings
+
+
+class _IPv4SMTP(smtplib.SMTP):
+    def _get_socket(self, host, port, timeout):
+        last_err: Exception | None = None
+        for af, socktype, proto, _, sa in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if timeout is not None:
+                    sock.settimeout(timeout)
+                sock.connect(sa)
+                return sock
+            except OSError as exc:
+                last_err = exc
+                if sock:
+                    sock.close()
+        raise last_err or OSError(f"Could not connect over IPv4 to {host}:{port}")
+
+
+class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
+    def _get_socket(self, host, port, timeout):
+        last_err: Exception | None = None
+        for af, socktype, proto, _, sa in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if timeout is not None:
+                    sock.settimeout(timeout)
+                sock.connect(sa)
+                return self.context.wrap_socket(sock, server_hostname=host)
+            except OSError as exc:
+                last_err = exc
+                if sock:
+                    sock.close()
+        raise last_err or OSError(f"Could not connect over IPv4 SSL to {host}:{port}")
 
 
 AI_DISCLOSURE_FOOTER = (
@@ -163,18 +201,19 @@ def _dispatch_external_email(
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = in_reply_to
         msg.set_content(body)
+        ctx = ssl.create_default_context()
         if settings.SMTP_PORT == 465:
-            with smtplib.SMTP_SSL(settings.SMTP_HOST, 465, timeout=15) as server:
+            with _IPv4SMTP_SSL(settings.SMTP_HOST, 465, timeout=12, context=ctx) as server:
                 server.ehlo()
                 if settings.SMTP_USER and settings.SMTP_PASSWORD:
                     server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
                 server.send_message(msg)
         else:
             try:
-                with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as server:
+                with _IPv4SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=12) as server:
                     server.ehlo()
                     if settings.SMTP_USE_TLS:
-                        server.starttls()
+                        server.starttls(context=ctx)
                         server.ehlo()
                     if settings.SMTP_USER and settings.SMTP_PASSWORD:
                         server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
@@ -182,7 +221,7 @@ def _dispatch_external_email(
             except Exception:
                 if settings.SMTP_PORT != 587:
                     raise
-                with smtplib.SMTP_SSL(settings.SMTP_HOST, 465, timeout=15) as server:
+                with _IPv4SMTP_SSL(settings.SMTP_HOST, 465, timeout=12, context=ctx) as server:
                     server.ehlo()
                     if settings.SMTP_USER and settings.SMTP_PASSWORD:
                         server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)

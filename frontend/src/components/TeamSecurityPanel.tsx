@@ -34,6 +34,8 @@ export function TeamSecurityPanel({ currentUser, onUpdated }: Props) {
   const [llmProvider, setLlmProvider] = useState<"auto" | "gemini" | "openai" | "local">("auto");
   const [geminiKey, setGeminiKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
+  const [resendKey, setResendKey] = useState("");
+  const [emailFrom, setEmailFrom] = useState("");
   const [slackWebhook, setSlackWebhook] = useState("");
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -100,11 +102,14 @@ export function TeamSecurityPanel({ currentUser, onUpdated }: Props) {
         llm_provider: llmProvider,
         gemini_api_key: geminiKey || undefined,
         openai_api_key: openaiKey || undefined,
+        resend_api_key: resendKey || undefined,
+        email_from_address: emailFrom || undefined,
         slack_webhook_url: slackWebhook || undefined,
         rotate_webhook_secret: rotateWebhook,
       });
       setGeminiKey("");
       setOpenaiKey("");
+      setResendKey("");
       setFeedback({ type: "success", text: res.message });
       await refresh();
       onUpdated();
@@ -301,6 +306,34 @@ export function TeamSecurityPanel({ currentUser, onUpdated }: Props) {
                   value={openaiKey}
                   onChange={(e) => setOpenaiKey(e.target.value)}
                   placeholder="sk-... (leave blank to keep existing)"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="flex items-center justify-between font-semibold text-slate-700">
+                  <span>Resend API Key (HTTPS Outbound Mail — works on Render Free Tier)</span>
+                  <span className={secSettings?.resend_configured ? "text-emerald-600" : "text-slate-400"}>
+                    {secSettings?.resend_configured ? "✓ Key Saved" : "Not set"}
+                  </span>
+                </label>
+                <input
+                  type="password"
+                  value={resendKey}
+                  onChange={(e) => setResendKey(e.target.value)}
+                  placeholder="re_... (free 3,000 emails/mo at resend.com)"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="font-semibold text-slate-700">
+                  Outbound From Email (e.g., onboarding@resend.dev or your verified domain)
+                </label>
+                <input
+                  value={emailFrom}
+                  onChange={(e) => setEmailFrom(e.target.value)}
+                  placeholder={secSettings?.email_from_address || "onboarding@resend.dev"}
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>

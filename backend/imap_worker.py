@@ -19,6 +19,8 @@ import email
 import imaplib
 import re
 import smtplib
+import socket
+import ssl
 import threading
 import time
 from datetime import datetime, timezone
@@ -29,6 +31,46 @@ from typing import Any
 import pipeline_engine
 from config import settings
 from database import SessionLocal
+
+
+class _IPv4SMTP(smtplib.SMTP):
+    """Forces IPv4 socket resolution so IPv4-only cloud hosts (like Render) never hit IPv6 Errno 101."""
+
+    def _get_socket(self, host, port, timeout):
+        last_err: Exception | None = None
+        for af, socktype, proto, _, sa in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if timeout is not None:
+                    sock.settimeout(timeout)
+                sock.connect(sa)
+                return sock
+            except OSError as exc:
+                last_err = exc
+                if sock:
+                    sock.close()
+        raise last_err or OSError(f"Could not connect over IPv4 to {host}:{port}")
+
+
+class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
+    """Forces IPv4 socket resolution while preserving TLS SNI hostname verification."""
+
+    def _get_socket(self, host, port, timeout):
+        last_err: Exception | None = None
+        for af, socktype, proto, _, sa in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if timeout is not None:
+                    sock.settimeout(timeout)
+                sock.connect(sa)
+                return self.context.wrap_socket(sock, server_hostname=host)
+            except OSError as exc:
+                last_err = exc
+                if sock:
+                    sock.close()
+        raise last_err or OSError(f"Could not connect over IPv4 SSL to {host}:{port}")
 
 
 def _decode_mime_header(value: str | None) -> str:
@@ -170,24 +212,26 @@ def test_mailbox_credentials(
         errors.append(f"IMAP login failed ({imap_host}:{imap_port}): {exc}")
 
     try:
+        ctx = ssl.create_default_context()
         if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as smtp:
+            with _IPv4SMTP_SSL(smtp_host, 465, timeout=12, context=ctx) as smtp:
                 smtp.ehlo()
                 smtp.login(email_user, app_password)
                 smtp_ok = True
         else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as smtp:
+            with _IPv4SMTP(smtp_host, smtp_port, timeout=12) as smtp:
                 smtp.ehlo()
                 if smtp_use_tls:
-                    smtp.starttls()
+                    smtp.starttls(context=ctx)
                     smtp.ehlo()
                 smtp.login(email_user, app_password)
                 smtp_ok = True
     except Exception as exc:
-        # Automatic fallback to SSL port 465 when port 587 STARTTLS is blocked by ISP/antivirus
+        # Automatic fallback to SSL port 465 over IPv4 when port 587 STARTTLS is blocked
         if smtp_port == 587:
             try:
-                with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as smtp:
+                ctx = ssl.create_default_context()
+                with _IPv4SMTP_SSL(smtp_host, 465, timeout=12, context=ctx) as smtp:
                     smtp.ehlo()
                     smtp.login(email_user, app_password)
                     smtp_ok = True
