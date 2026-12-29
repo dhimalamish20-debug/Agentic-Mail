@@ -1,25 +1,18 @@
 "use client";
 
 import { useState } from "react";
-import {
-  Mail,
-  CheckCircle2,
-  RefreshCw,
-  PauseCircle,
-  ShieldCheck,
-  AlertCircle,
-  Zap,
-  Lock,
-} from "lucide-react";
+import { Lock, Mail, PauseCircle, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, MailboxStatus } from "@/lib/api";
+import { Button, FieldLabel, Input, PageHeader, Surface } from "./ui/Primitives";
 
 interface Props {
   mailbox: MailboxStatus | null;
   onUpdated: () => void;
   onOpenApplication: (id: number) => void;
+  onToast: (type: "success" | "error" | "info", message: string) => void;
 }
 
-export function EmailConnectPanel({ mailbox, onUpdated, onOpenApplication }: Props) {
+export function EmailConnectPanel({ mailbox, onUpdated, onOpenApplication, onToast }: Props) {
   const [provider, setProvider] = useState<"gmail" | "outlook" | "custom">("gmail");
   const [emailUser, setEmailUser] = useState(mailbox?.email_user || "");
   const [appPassword, setAppPassword] = useState("");
@@ -28,17 +21,15 @@ export function EmailConnectPanel({ mailbox, onUpdated, onOpenApplication }: Pro
   const [smtpHost, setSmtpHost] = useState(mailbox?.smtp_host || "smtp.gmail.com");
   const [smtpPort, setSmtpPort] = useState(mailbox?.smtp_port || 587);
   const [pollSeconds, setPollSeconds] = useState(mailbox?.poll_seconds || 15);
-  const [fromName, setFromName] = useState("Company Hiring Team");
+  const [fromName, setFromName] = useState("Hiring Team");
   const [onlyNewFromNow, setOnlyNewFromNow] = useState(true);
   const [updatePipelines, setUpdatePipelines] = useState(true);
 
   const [busy, setBusy] = useState<"connect" | "sync" | "disconnect" | null>(null);
-  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   async function handleConnect(e: React.FormEvent) {
     e.preventDefault();
     setBusy("connect");
-    setFeedback(null);
     try {
       const res = await api.configureMailbox({
         provider,
@@ -54,16 +45,15 @@ export function EmailConnectPanel({ mailbox, onUpdated, onOpenApplication }: Pro
         from_name: fromName.trim() || "Agentic Mail Assistant",
       });
       setAppPassword("");
-      setFeedback({
-        type: "success",
-        text: `${res.message}${res.updated_pipelines > 0 ? ` Updated ${res.updated_pipelines} pipeline intake address(es).` : ""}`,
-      });
+      onToast(
+        "success",
+        `${res.message}${
+          res.updated_pipelines > 0 ? ` Updated ${res.updated_pipelines} pipeline(s).` : ""
+        }`
+      );
       onUpdated();
     } catch (err: unknown) {
-      setFeedback({
-        type: "error",
-        text: err instanceof Error ? err.message : "Failed to connect mailbox",
-      });
+      onToast("error", err instanceof Error ? err.message : "Failed to connect mailbox");
     } finally {
       setBusy(null);
     }
@@ -71,20 +61,19 @@ export function EmailConnectPanel({ mailbox, onUpdated, onOpenApplication }: Pro
 
   async function handleSyncNow() {
     setBusy("sync");
-    setFeedback(null);
     try {
       const res = await api.syncMailboxNow(true);
       if (res.status === "error") {
-        setFeedback({ type: "error", text: res.error || "Sync error" });
+        onToast("error", res.error || "Sync failed");
       } else {
-        setFeedback({
-          type: "success",
-          text: `Inbox checked! Processed ${res.processed} new email(s), ignored ${res.ignored} spam/auto/self email(s).`,
-        });
+        onToast(
+          "success",
+          `Inbox synced: ${res.processed} new email(s) processed, ${res.ignored} filtered.`
+        );
       }
       onUpdated();
     } catch (err: unknown) {
-      setFeedback({ type: "error", text: err instanceof Error ? err.message : "Sync failed" });
+      onToast("error", err instanceof Error ? err.message : "Sync failed");
     } finally {
       setBusy(null);
     }
@@ -92,334 +81,295 @@ export function EmailConnectPanel({ mailbox, onUpdated, onOpenApplication }: Pro
 
   async function handleDisconnect() {
     setBusy("disconnect");
-    setFeedback(null);
     try {
       const res = await api.disconnectMailbox();
-      setFeedback({ type: "success", text: res.message });
+      onToast("info", res.message);
       onUpdated();
     } catch (err: unknown) {
-      setFeedback({ type: "error", text: err instanceof Error ? err.message : "Disconnect failed" });
+      onToast("error", err instanceof Error ? err.message : "Could not pause auto-sync");
     } finally {
       setBusy(null);
     }
   }
 
   return (
-    <div className="grid gap-6 lg:grid-cols-3">
-      {/* Left 2 cols: Connection Setup Form */}
-      <div className="lg:col-span-2 space-y-4">
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-                <Zap className="h-5 w-5 text-emerald-600" />
-                Connect Real Company Mailbox (Automatic IMAP + SMTP Sync)
-              </h2>
-              <p className="mt-1 text-xs text-slate-500">
-                Once connected, anyone who sends a CV/email to your company inbox is automatically screened through Block 1 → Block 2 → Block 3, receives real Q&amp;A follow-up emails, and lands in your Approval Queue automatically!
-              </p>
-            </div>
-            {mailbox?.running && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-700">
-                <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
-                Auto-Sync Live
-              </span>
+    <div className="space-y-6">
+      <PageHeader
+        title="Connect Email"
+        description="Link a company inbox via IMAP/SMTP for continuous incoming email ingestion and automated screening."
+        actions={
+          <>
+            {mailbox?.email_user && (
+              <Button variant="secondary" onClick={handleSyncNow} disabled={busy !== null}>
+                <RefreshCw className={`h-3.5 w-3.5 ${busy === "sync" ? "animate-spin" : ""}`} />
+                {busy === "sync" ? "Checking Inbox..." : "Sync Unread Now"}
+              </Button>
             )}
-          </div>
+            {mailbox?.running && (
+              <Button variant="danger" onClick={handleDisconnect} disabled={busy !== null}>
+                <PauseCircle className="h-3.5 w-3.5" />
+                Pause Sync
+              </Button>
+            )}
+          </>
+        }
+      />
 
-          {feedback && (
-            <div
-              className={`mt-4 flex items-start gap-2 rounded-xl border px-4 py-3 text-xs ${
-                feedback.type === "success"
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                  : "border-rose-200 bg-rose-50 text-rose-800"
-              }`}
-            >
-              {feedback.type === "success" ? (
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-              ) : (
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              )}
-              <span>{feedback.text}</span>
+      {/* Compact Connection Status Bar */}
+      <Surface className="overflow-hidden">
+        <div className="grid grid-cols-2 divide-y divide-[#efefec] sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+          <div className="px-4 py-3">
+            <div className="text-[11px] font-medium text-[#7a7a73]">Listener Status</div>
+            <div className="mt-1 flex items-center gap-1.5 text-[13px] font-semibold">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  mailbox?.running ? "bg-[#059669]" : "bg-[#a8a8a0]"
+                }`}
+              />
+              <span className={mailbox?.running ? "text-[#047857]" : "text-[#575752]"}>
+                {mailbox?.running ? "Live Auto-Sync" : "Disconnected / Paused"}
+              </span>
             </div>
-          )}
+          </div>
+          <div className="px-4 py-3">
+            <div className="text-[11px] font-medium text-[#7a7a73]">Connected Mailbox</div>
+            <div className="mt-1 truncate font-mono text-[12.5px] font-medium text-[#141413]">
+              {mailbox?.email_user || "Not configured"}
+            </div>
+          </div>
+          <div className="px-4 py-3">
+            <div className="text-[11px] font-medium text-[#7a7a73]">Last Polled</div>
+            <div className="mt-1 font-mono text-[12.5px] text-[#3f3f3a] tabular-nums">
+              {mailbox?.last_poll_at
+                ? new Date(mailbox.last_poll_at).toLocaleTimeString()
+                : "Never"}
+            </div>
+          </div>
+          <div className="px-4 py-3">
+            <div className="text-[11px] font-medium text-[#7a7a73]">Session Volume</div>
+            <div className="mt-1 font-mono text-[12.5px] text-[#141413] tabular-nums">
+              {mailbox?.processed_count ?? 0} processed · {mailbox?.ignored_count ?? 0} filtered
+            </div>
+          </div>
+        </div>
+      </Surface>
 
-          <form onSubmit={handleConnect} className="mt-5 space-y-4 text-xs">
-            {/* Provider Selector */}
-            <div>
-              <label className="font-semibold text-slate-700">Email Provider</label>
-              <div className="mt-1.5 grid grid-cols-3 gap-2">
-                {(
-                  [
-                    ["gmail", "Gmail / Google Workspace", "imap.gmail.com"],
-                    ["outlook", "Outlook / Microsoft 365", "outlook.office365.com"],
-                    ["custom", "Custom Company IMAP", "Your own mail host"],
-                  ] as const
-                ).map(([key, title, sub]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setProvider(key)}
-                    className={`rounded-xl border p-3 text-left transition ${
-                      provider === key
-                        ? "border-indigo-500 bg-indigo-50/70 text-indigo-950"
-                        : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-white"
-                    }`}
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* Left 7 cols: Configuration Form */}
+        <div className="space-y-6 lg:col-span-7">
+          <Surface className="p-5">
+            <h2 className="text-[14px] font-semibold text-[#141413]">Mailbox Connection Settings</h2>
+            <p className="mt-0.5 text-[12px] text-[#7a7a73]">
+              Credentials are encrypted at rest in PostgreSQL so auto-sync resumes automatically after server restarts.
+            </p>
+
+            {mailbox?.last_error && (
+              <div className="mt-3 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-[12px] text-[#991b1b]">
+                Last sync error: {mailbox.last_error}
+              </div>
+            )}
+
+            <form onSubmit={handleConnect} className="mt-5 space-y-4">
+              <div>
+                <FieldLabel>Provider</FieldLabel>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      ["gmail", "Gmail / Workspace", "imap.gmail.com"],
+                      ["outlook", "Outlook / 365", "outlook.office365.com"],
+                      ["custom", "Custom IMAP", "Any mail server"],
+                    ] as const
+                  ).map(([key, title, sub]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setProvider(key)}
+                      className={`rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                        provider === key
+                          ? "border-[#141413] bg-[#f7f7f5] text-[#141413]"
+                          : "border-[#e6e6e2] bg-white text-[#575752] hover:bg-[#fbfbfa]"
+                      }`}
+                    >
+                      <div className="text-[12.5px] font-semibold">{title}</div>
+                      <div className="mt-0.5 font-mono text-[10.5px] text-[#8a8a83]">{sub}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid gap-3.5 sm:grid-cols-2">
+                <div>
+                  <FieldLabel>Company Intake Email *</FieldLabel>
+                  <Input
+                    required
+                    type="email"
+                    value={emailUser}
+                    onChange={(e) => setEmailUser(e.target.value)}
+                    placeholder="careers@company.com"
+                  />
+                </div>
+                <div>
+                  <FieldLabel
+                    hint={
+                      <span className="inline-flex items-center gap-1">
+                        <Lock className="h-3 w-3" /> Encrypted
+                      </span>
+                    }
                   >
-                    <div className="font-bold">{title}</div>
-                    <div className="mt-0.5 text-[10px] text-slate-500">{sub}</div>
-                  </button>
+                    App Password *
+                  </FieldLabel>
+                  <Input
+                    required
+                    type="password"
+                    value={appPassword}
+                    onChange={(e) => setAppPassword(e.target.value)}
+                    placeholder="16-character App Password"
+                  />
+                </div>
+              </div>
+
+              {provider === "custom" && (
+                <div className="grid gap-3.5 sm:grid-cols-4">
+                  <div className="sm:col-span-2">
+                    <FieldLabel>IMAP Host *</FieldLabel>
+                    <Input
+                      required
+                      value={imapHost}
+                      onChange={(e) => setImapHost(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel>IMAP Port</FieldLabel>
+                    <Input
+                      type="number"
+                      value={imapPort}
+                      onChange={(e) => setImapPort(Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <FieldLabel>SMTP Host *</FieldLabel>
+                    <Input
+                      required
+                      value={smtpHost}
+                      onChange={(e) => setSmtpHost(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel>SMTP Port</FieldLabel>
+                    <Input
+                      type="number"
+                      value={smtpPort}
+                      onChange={(e) => setSmtpPort(Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="grid gap-3.5 sm:grid-cols-2">
+                <div>
+                  <FieldLabel>Sender Display Name</FieldLabel>
+                  <Input
+                    value={fromName}
+                    onChange={(e) => setFromName(e.target.value)}
+                    placeholder="Acme Hiring Team"
+                  />
+                </div>
+                <div>
+                  <FieldLabel>Polling Cadence (seconds)</FieldLabel>
+                  <Input
+                    type="number"
+                    min={5}
+                    max={300}
+                    value={pollSeconds}
+                    onChange={(e) => setPollSeconds(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2 rounded-lg border border-[#e6e6e2] bg-[#fbfbfa] p-3.5 text-[12px] text-[#3f3f3a]">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={onlyNewFromNow}
+                    onChange={(e) => setOnlyNewFromNow(e.target.checked)}
+                  />
+                  Only process newly arriving emails from now onward (never touch historical unread mail)
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={updatePipelines}
+                    onChange={(e) => setUpdatePipelines(e.target.checked)}
+                  />
+                  Update `.local` pipeline intake addresses to match this mailbox
+                </label>
+              </div>
+
+              <div className="pt-1">
+                <Button type="submit" variant="primary" size="md" disabled={busy !== null}>
+                  <Mail className="h-3.5 w-3.5" />
+                  {busy === "connect" ? "Verifying Credentials..." : "Test & Activate Live Sync"}
+                </Button>
+              </div>
+            </form>
+          </Surface>
+        </div>
+
+        {/* Right 5 cols: Live Event Stream + Setup Reference */}
+        <div className="space-y-6 lg:col-span-5">
+          <Surface className="overflow-hidden">
+            <div className="border-b border-[#efefec] px-5 py-3.5">
+              <h3 className="text-[13.5px] font-semibold text-[#141413]">Live Ingestion Log</h3>
+              <p className="text-[11.5px] text-[#7a7a73]">Recent incoming messages detected by IMAP.</p>
+            </div>
+            {!mailbox?.recent_events?.length ? (
+              <div className="px-5 py-10 text-center text-[12.5px] text-[#8a8a83]">
+                No live emails ingested during this server session yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#efefec]">
+                {mailbox.recent_events.map((ev, i) => (
+                  <div
+                    key={i}
+                    className="flex items-center justify-between gap-2 px-5 py-3 text-[12px]"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-[#141413]">
+                        {ev.sender_email} · {ev.subject || "(No subject)"}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[#7a7a73]">
+                        {ev.attachments} file(s) · {ev.current_state || ev.status} ·{" "}
+                        {new Date(ev.timestamp).toLocaleTimeString()}
+                      </p>
+                    </div>
+                    {ev.application_id && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => onOpenApplication(ev.application_id!)}
+                      >
+                        Open
+                      </Button>
+                    )}
+                  </div>
                 ))}
               </div>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="font-semibold text-slate-700">Company Intake Email Address *</label>
-                <input
-                  required
-                  type="email"
-                  value={emailUser}
-                  onChange={(e) => setEmailUser(e.target.value)}
-                  placeholder="yourcompany.hiring@gmail.com"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-              <div>
-                <label className="flex items-center gap-1 font-semibold text-slate-700">
-                  <Lock className="h-3 w-3 text-slate-400" />
-                  16-Character App Password *
-                </label>
-                <input
-                  required
-                  type="password"
-                  value={appPassword}
-                  onChange={(e) => setAppPassword(e.target.value)}
-                  placeholder="xxxx xxxx xxxx xxxx"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-            </div>
-
-            {provider === "custom" && (
-              <div className="grid gap-3 sm:grid-cols-4">
-                <div className="sm:col-span-2">
-                  <label className="font-semibold text-slate-700">IMAP Host *</label>
-                  <input
-                    required
-                    value={imapHost}
-                    onChange={(e) => setImapHost(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">IMAP Port</label>
-                  <input
-                    type="number"
-                    value={imapPort}
-                    onChange={(e) => setImapPort(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="font-semibold text-slate-700">SMTP Host *</label>
-                  <input
-                    required
-                    value={smtpHost}
-                    onChange={(e) => setSmtpHost(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">SMTP Port</label>
-                  <input
-                    type="number"
-                    value={smtpPort}
-                    onChange={(e) => setSmtpPort(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                  />
-                </div>
-              </div>
             )}
+          </Surface>
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="font-semibold text-slate-700">Sender Display Name</label>
-                <input
-                  value={fromName}
-                  onChange={(e) => setFromName(e.target.value)}
-                  placeholder="Acme Hiring Team"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-              <div>
-                <label className="font-semibold text-slate-700">Auto-Check Interval (seconds)</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={300}
-                  value={pollSeconds}
-                  onChange={(e) => setPollSeconds(Number(e.target.value))}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-              <label className="flex items-center gap-2 font-medium text-slate-800">
-                <input
-                  type="checkbox"
-                  checked={onlyNewFromNow}
-                  onChange={(e) => setOnlyNewFromNow(e.target.checked)}
-                />
-                Safety Guard: Only process brand-new emails arriving from now on (never touch old unread emails)
-              </label>
-              <label className="flex items-center gap-2 font-medium text-slate-800">
-                <input
-                  type="checkbox"
-                  checked={updatePipelines}
-                  onChange={(e) => setUpdatePipelines(e.target.checked)}
-                />
-                Automatically update `.local` pipeline intake addresses to this company email
-              </label>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5 pt-1">
-              <button
-                type="submit"
-                disabled={busy !== null}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
-              >
-                <Mail className="h-4 w-4" />
-                {busy === "connect" ? "Testing IMAP & SMTP..." : "Test & Activate Live Auto-Sync"}
-              </button>
-
-              {mailbox?.email_user && (
-                <button
-                  type="button"
-                  onClick={handleSyncNow}
-                  disabled={busy !== null}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${busy === "sync" ? "animate-spin" : ""}`} />
-                  {busy === "sync" ? "Checking Inbox..." : "Sync Today's Unread Now"}
-                </button>
-              )}
-
-              {mailbox?.running && (
-                <button
-                  type="button"
-                  onClick={handleDisconnect}
-                  disabled={busy !== null}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
-                >
-                  <PauseCircle className="h-3.5 w-3.5" />
-                  Pause Auto-Sync
-                </button>
-              )}
-            </div>
-          </form>
-        </div>
-
-        {/* Live Sync Activity Feed */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-          <h3 className="text-sm font-bold text-slate-900">Live Incoming Email Activity</h3>
-          {!mailbox?.recent_events?.length ? (
-            <p className="mt-3 rounded-xl bg-slate-50 p-6 text-center text-xs text-slate-500">
-              No live emails ingested yet. Connect your company email above, then send a test email with a PDF/DOCX CV from another account!
-            </p>
-          ) : (
-            <div className="mt-3 space-y-2 text-xs">
-              {mailbox.recent_events.map((ev, i) => (
-                <div
-                  key={i}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5"
-                >
-                  <div>
-                    <p className="font-semibold text-slate-900">
-                      {ev.sender_email} — {ev.subject || "(No subject)"}
-                    </p>
-                    <p className="text-[11px] text-slate-500">
-                      {ev.attachments} attachment(s) • {ev.current_state || ev.status}
-                      {ev.reason ? ` (${ev.reason})` : ""} • {new Date(ev.timestamp).toLocaleTimeString()}
-                    </p>
-                  </div>
-                  {ev.application_id && (
-                    <button
-                      onClick={() => onOpenApplication(ev.application_id!)}
-                      className="rounded-lg bg-white border border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50"
-                    >
-                      Open Dossier
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Right col: Gmail App Password 30-second guide & Live Status */}
-      <div className="space-y-4">
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-2.5 text-xs">
-          <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
-            <ShieldCheck className="h-4 w-4 text-emerald-600" />
-            Live Sync Status
-          </h3>
-          <div className="flex justify-between">
-            <span className="text-slate-500">Auto-Sync</span>
-            <strong className={mailbox?.running ? "text-emerald-700" : "text-slate-600"}>
-              {mailbox?.running ? "RUNNING" : "PAUSED / NOT CONNECTED"}
-            </strong>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-slate-500">Connected Inbox</span>
-            <strong className="truncate max-w-[170px] text-slate-900">
-              {mailbox?.email_user || "None"}
-            </strong>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-slate-500">Last Checked</span>
-            <span className="text-slate-700">
-              {mailbox?.last_poll_at ? new Date(mailbox.last_poll_at).toLocaleTimeString() : "—"}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-slate-500">Processed / Ignored</span>
-            <strong>
-              {mailbox?.processed_count ?? 0} / {mailbox?.ignored_count ?? 0}
-            </strong>
-          </div>
-          {mailbox?.last_error && (
-            <p className="rounded-lg bg-rose-50 p-2 text-[11px] text-rose-700">{mailbox.last_error}</p>
-          )}
-        </div>
-
-        <div className="rounded-2xl border border-blue-200 bg-blue-50/60 p-5 text-xs space-y-2.5">
-          <h3 className="text-sm font-bold text-blue-950">How to Get a Gmail App Password (30 sec)</h3>
-          <ol className="list-decimal space-y-1.5 pl-4 text-blue-900 leading-relaxed">
-            <li>
-              Sign in to the Gmail account you want to use as your company intake inbox (e.g.,{" "}
-              <code className="rounded bg-white px-1">myhiring@gmail.com</code>).
-            </li>
-            <li>
-              Go to <strong>Google Account → Security → 2-Step Verification</strong> (turn it ON if off).
-            </li>
-            <li>
-              Search <strong>&ldquo;App passwords&rdquo;</strong> at the top of Google Account, type{" "}
-              <strong>Agentic Mail</strong>, and click <strong>Create</strong>.
-            </li>
-            <li>
-              Copy the 16-letter password and paste it into the form on the left, then click{" "}
-              <strong>Test &amp; Activate Live Auto-Sync</strong>.
-            </li>
-            <li>
-              Now send an email with your PDF/DOCX CV from another email address to your connected Gmail — watch it screen and reply automatically!
-            </li>
-          </ol>
-          <p className="pt-1 text-[11px] text-blue-800">
-            <strong>Tip:</strong> Turn on <strong>Shadow Mode</strong> on your pipeline first if you want to verify what AI would reply before letting it email real senders.
-          </p>
+          <Surface className="p-5 text-[12px] space-y-2.5">
+            <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-[#141413]">
+              <ShieldCheck className="h-4 w-4 text-[#047857]" />
+              Gmail App Password Setup
+            </h3>
+            <ol className="list-decimal space-y-1.5 pl-4 leading-relaxed text-[#575752]">
+              <li>Enable 2-Step Verification on your Google Account.</li>
+              <li>
+                Open <span className="font-mono text-[11px] text-[#141413]">myaccount.google.com/apppasswords</span> and generate a 16-character App Password.
+              </li>
+              <li>Paste it here. If hosted on Render Free Tier (which blocks outbound SMTP ports), configure a free Brevo or Resend HTTPS key under <strong>Settings</strong> for outbound replies.</li>
+            </ol>
+          </Surface>
         </div>
       </div>
     </div>

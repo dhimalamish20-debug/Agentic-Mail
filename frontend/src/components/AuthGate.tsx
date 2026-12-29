@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Lock, Mail, ShieldCheck, UserPlus, LogIn, AlertCircle } from "lucide-react";
+import { AlertCircle, Lock, LogIn, ShieldCheck, UserPlus } from "lucide-react";
 import { api, AuthUser, setAuthToken } from "@/lib/api";
+import { Button, FieldLabel, Input } from "./ui/Primitives";
 
 interface Props {
   onAuthenticated: (user: AuthUser) => void;
@@ -11,8 +12,8 @@ interface Props {
 export function AuthGate({ onAuthenticated }: Props) {
   const [mode, setMode] = useState<"loading" | "setup" | "login" | "invite">("loading");
   const [inviteToken, setInviteToken] = useState<string | null>(null);
-  const [inviteEmail, setInviteEmail] = useState<string>("");
-  const [inviteRole, setInviteRole] = useState<string>("reviewer");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState("reviewer");
 
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
@@ -25,10 +26,10 @@ export function AuthGate({ onAuthenticated }: Props) {
     const inv = params.get("invite");
 
     if (inv) {
-      setInviteToken(inv);
       api
         .verifyInvite(inv)
         .then((info) => {
+          setInviteToken(inv);
           setInviteEmail(info.email);
           setInviteRole(info.role);
           setMode("invite");
@@ -42,11 +43,9 @@ export function AuthGate({ onAuthenticated }: Props) {
 
     api
       .getAuthStatus()
-      .then((st) => {
-        setMode(st.initialized ? "login" : "setup");
-      })
+      .then((st) => setMode(st.initialized ? "login" : "setup"))
       .catch((e) => {
-        setError(`Cannot reach backend API: ${e.message}`);
+        setError(e.message || "Cannot reach backend API");
         setMode("login");
       });
   }, []);
@@ -78,42 +77,51 @@ export function AuthGate({ onAuthenticated }: Props) {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-slate-100 via-blue-50/40 to-indigo-100/50 px-4 py-12">
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-xl">
-        <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white shadow-sm">
-            <Mail className="h-6 w-6" />
+    <div className="flex min-h-screen flex-col items-center justify-center bg-[#f7f7f5] px-4 py-12">
+      <div className="w-full max-w-[400px] rounded-xl border border-[#e6e6e2] bg-white p-7 shadow-[0_4px_20px_rgba(20,20,19,0.05)]">
+        {/* Monogram Header */}
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#141413] text-white">
+            <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.1">
+              <path d="M4 7.5 12 13l8-5.5" strokeLinecap="round" strokeLinejoin="round" />
+              <rect x="3.5" y="5.5" width="17" height="13" rx="2.5" />
+            </svg>
           </div>
           <div>
-            <h1 className="text-lg font-extrabold text-slate-900">Agentic Mail</h1>
-            <p className="text-xs font-medium text-slate-500">Invite-Only Private Team Workspace</p>
+            <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-[#141413]">
+              Agentic Mail
+            </h1>
+            <p className="text-[11.5px] text-[#7a7a73]">
+              AI Screens &amp; Chases · Human Approves · AI Auto-Sends
+            </p>
           </div>
         </div>
 
         {mode === "loading" ? (
-          <div className="py-12 text-center text-sm text-slate-500">Checking workspace security...</div>
+          <div className="py-12 text-center text-[13px] text-[#8a8a83]">
+            Verifying workspace status...
+          </div>
         ) : (
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-            {mode === "setup" && (
-              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 text-xs text-indigo-900">
-                <p className="font-bold">First-Time Founder Setup</p>
-                <p className="mt-1 leading-relaxed">
-                  Create your Admin account below. Once created, public sign-ups are permanently locked — co-founders can only join via invite links you create.
-                </p>
-              </div>
-            )}
-
-            {mode === "invite" && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-900">
-                <p className="font-bold">You&apos;ve Been Invited ({inviteRole})</p>
-                <p className="mt-1">
-                  Creating team account for <strong>{inviteEmail}</strong>.
-                </p>
-              </div>
-            )}
+            <div>
+              <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-[#141413]">
+                {mode === "setup"
+                  ? "Initialize Founder Workspace"
+                  : mode === "invite"
+                  ? "Accept Team Invitation"
+                  : "Sign in to your workspace"}
+              </h2>
+              <p className="mt-1 text-[12.5px] text-[#575752]">
+                {mode === "setup"
+                  ? "Create the first Admin account. Public registration locks permanently afterward."
+                  : mode === "invite"
+                  ? `Invited as ${inviteRole} for ${inviteEmail}.`
+                  : "Invite-only workspace. Enter your team credentials."}
+              </p>
+            </div>
 
             {error && (
-              <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+              <div className="flex items-start gap-2 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2.5 text-[12px] text-[#991b1b]">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>{error}</span>
               </div>
@@ -121,73 +129,66 @@ export function AuthGate({ onAuthenticated }: Props) {
 
             {(mode === "setup" || mode === "invite") && (
               <div>
-                <label className="block text-xs font-semibold text-slate-700">Your Full Name</label>
-                <input
+                <FieldLabel>Full Name</FieldLabel>
+                <Input
                   required
                   minLength={2}
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  placeholder="e.g., Amish Dhimal"
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none"
+                  placeholder="Alex Morgan"
                 />
               </div>
             )}
 
             {mode !== "invite" && (
               <div>
-                <label className="block text-xs font-semibold text-slate-700">Work Email</label>
-                <input
+                <FieldLabel>Work Email</FieldLabel>
+                <Input
                   required
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="founder@yourstartup.com"
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none"
+                  placeholder="founder@company.com"
                 />
               </div>
             )}
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700">
-                Password {mode !== "login" && "(min 8 characters)"}
-              </label>
-              <input
+              <FieldLabel hint={mode !== "login" ? "Min 8 characters" : undefined}>
+                Password
+              </FieldLabel>
+              <Input
                 required
                 type="password"
                 minLength={mode === "login" ? 1 : 8}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none"
               />
             </div>
 
-            <button
-              type="submit"
-              disabled={busy}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
-            >
+            <Button type="submit" variant="primary" size="md" disabled={busy} className="w-full">
               {mode === "setup" ? (
                 <>
                   <ShieldCheck className="h-4 w-4" />
-                  {busy ? "Locking Workspace..." : "Create Founder Admin Account"}
+                  {busy ? "Initializing..." : "Create Founder Admin"}
                 </>
               ) : mode === "invite" ? (
                 <>
                   <UserPlus className="h-4 w-4" />
-                  {busy ? "Joining Team..." : "Accept Invite & Join Workspace"}
+                  {busy ? "Joining..." : "Join Workspace"}
                 </>
               ) : (
                 <>
                   <LogIn className="h-4 w-4" />
-                  {busy ? "Signing In..." : "Sign In"}
+                  {busy ? "Signing in..." : "Sign In"}
                 </>
               )}
-            </button>
+            </Button>
 
-            <div className="flex items-center justify-center gap-1.5 pt-2 text-[11px] text-slate-400">
-              <Lock className="h-3.5 w-3.5" />
-              <span>Protected by PBKDF2-SHA256 &amp; Signed Session Tokens</span>
+            <div className="flex items-center justify-center gap-1.5 border-t border-[#efefec] pt-3.5 text-[11px] text-[#8a8a83]">
+              <Lock className="h-3 w-3" />
+              <span>PBKDF2-SHA256 · Signed HS256 Sessions · Private CVs</span>
             </div>
           </form>
         )}

@@ -13,15 +13,17 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Agentic Mail — AI Email Screening & Human Approval Gate",
+  title: "Agentic Mail — Automated Email Screening & Human Approval",
   description:
-    "3-Block AI email screening pipeline with Human-in-the-Loop 1-click approval and autonomous final sending.",
+    "AI screens and follows up through structured requirement gates. Humans approve in seconds. AI auto-sends.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
-      <body className="min-h-full bg-slate-50 text-slate-900">{children}</body>
+      <body className="min-h-full bg-[#f7f7f5] text-[#141413] selection:bg-blue-100 selection:text-blue-950">
+        {children}
+      </body>
     </html>
   );
 }

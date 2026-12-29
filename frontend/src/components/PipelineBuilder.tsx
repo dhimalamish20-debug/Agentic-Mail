@@ -1,24 +1,37 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
-  Plus,
-  Sparkles,
-  EyeOff,
-  Eye,
-  Trash2,
+  ArrowRight,
   Calendar,
-  Shield,
-  Check,
   Edit3,
+  Eye,
+  EyeOff,
+  GitBranch,
+  Plus,
+  Search,
+  Shield,
+  Trash2,
   X,
 } from "lucide-react";
 import { api, GateTemplate, Pipeline } from "@/lib/api";
+import {
+  Button,
+  ConfirmDialog,
+  EmptyState,
+  FieldLabel,
+  Input,
+  PageHeader,
+  Select,
+  Surface,
+  Textarea,
+} from "./ui/Primitives";
 
 interface Props {
   pipelines: Pipeline[];
   templates: GateTemplate[];
   onChanged: () => void;
+  onToast: (type: "success" | "error" | "info", message: string) => void;
 }
 
 const EMPTY_FORM = {
@@ -53,16 +66,43 @@ const EMPTY_FORM = {
   slack_webhook_url: "",
 };
 
-export function PipelineBuilder({ pipelines, templates, onChanged }: Props) {
+type ModalTab = "routing" | "criteria" | "qa" | "approval";
+
+export function PipelineBuilder({ pipelines, templates, onChanged, onToast }: Props) {
+  const [search, setSearch] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [modeFilter, setModeFilter] = useState<"all" | "live" | "shadow">("all");
+
   const [busyId, setBusyId] = useState<string | number | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [showEditor, setShowEditor] = useState(false);
+  const [modalTab, setModalTab] = useState<ModalTab>("routing");
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
+  const [deleteTarget, setDeleteTarget] = useState<Pipeline | null>(null);
+
+  const filteredPipelines = useMemo(() => {
+    return pipelines.filter((p) => {
+      if (categoryFilter !== "all" && p.category !== categoryFilter) return false;
+      if (modeFilter === "live" && p.shadow_mode) return false;
+      if (modeFilter === "shadow" && !p.shadow_mode) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        if (
+          !p.name.toLowerCase().includes(q) &&
+          !p.intake_email.toLowerCase().includes(q) &&
+          !(p.description || "").toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [pipelines, search, categoryFilter, modeFilter]);
 
   function openNew() {
     setEditingId(null);
     setForm(EMPTY_FORM);
+    setModalTab("routing");
     setShowEditor(true);
   }
 
@@ -98,17 +138,18 @@ export function PipelineBuilder({ pipelines, templates, onChanged }: Props) {
       data_retention_days: p.data_retention_days,
       slack_webhook_url: p.slack_webhook_url || "",
     });
+    setModalTab("routing");
     setShowEditor(true);
   }
 
-  async function handleInstantiateTemplate(templateId: string) {
-    setBusyId(templateId);
-    setError(null);
+  async function handleInstantiateTemplate(tpl: GateTemplate) {
+    setBusyId(tpl.template_id);
     try {
-      await api.instantiateTemplate(templateId);
+      await api.instantiateTemplate(tpl.template_id);
+      onToast("success", `Created workflow "${tpl.payload.name}" from preset.`);
       onChanged();
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Failed to create from template");
+      onToast("error", e instanceof Error ? e.message : "Failed to create pipeline from preset");
     } finally {
       setBusyId(null);
     }
@@ -118,22 +159,28 @@ export function PipelineBuilder({ pipelines, templates, onChanged }: Props) {
     setBusyId(p.id);
     try {
       await api.updatePipeline(p.id, { shadow_mode: !p.shadow_mode });
+      onToast(
+        "success",
+        `${p.name} switched to ${!p.shadow_mode ? "Shadow Mode (dry run)" : "Live Auto-Screen"}.`
+      );
       onChanged();
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Failed to toggle shadow mode");
+      onToast("error", e instanceof Error ? e.message : "Failed to toggle pipeline mode");
     } finally {
       setBusyId(null);
     }
   }
 
-  async function handleDelete(id: number) {
-    if (!confirm("Delete this pipeline and its applications?")) return;
-    setBusyId(id);
+  async function confirmDelete() {
+    if (!deleteTarget) return;
+    setBusyId(deleteTarget.id);
     try {
-      await api.deletePipeline(id);
+      await api.deletePipeline(deleteTarget.id);
+      onToast("success", `Deleted pipeline "${deleteTarget.name}".`);
+      setDeleteTarget(null);
       onChanged();
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Failed to delete pipeline");
+      onToast("error", e instanceof Error ? e.message : "Failed to delete pipeline");
     } finally {
       setBusyId(null);
     }
@@ -142,7 +189,6 @@ export function PipelineBuilder({ pipelines, templates, onChanged }: Props) {
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     setBusyId("save");
-    setError(null);
     try {
       const splitCsv = (s: string) =>
         s
@@ -196,13 +242,15 @@ export function PipelineBuilder({ pipelines, templates, onChanged }: Props) {
 
       if (editingId) {
         await api.updatePipeline(editingId, payload);
+        onToast("success", `Updated pipeline "${form.name}".`);
       } else {
         await api.createPipeline(payload);
+        onToast("success", `Created pipeline "${form.name}".`);
       }
       setShowEditor(false);
       onChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to save pipeline");
+      onToast("error", err instanceof Error ? err.message : "Failed to save pipeline");
     } finally {
       setBusyId(null);
     }
@@ -210,417 +258,595 @@ export function PipelineBuilder({ pipelines, templates, onChanged }: Props) {
 
   return (
     <div className="space-y-6">
-      {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</div>
-      )}
+      <PageHeader
+        title="Pipelines"
+        description="Configure multi-stage AI screening workflows, routing rules, Q&A follow-ups, and human approval gates."
+        actions={
+          <Button variant="primary" onClick={openNew}>
+            <Plus className="h-3.5 w-3.5" />
+            New Pipeline
+          </Button>
+        }
+      />
 
-      {/* Value Add #1: Ready-Made Gate Templates */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-              <Sparkles className="h-4 w-4 text-indigo-600" />
-              1-Click Ready-Made Gate Templates
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Pre-fills Block 1 (Doc check), Block 2 (Criteria), and Block 3 (Q&amp;A) so you go live in 3 minutes.
-            </p>
-          </div>
-          <button
-            onClick={openNew}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-          >
-            <Plus className="h-4 w-4" />
-            Custom Pipeline
-          </button>
-        </div>
-
-        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {templates.map((tpl) => (
-            <div
-              key={tpl.template_id}
-              className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-4 transition hover:border-indigo-300 hover:bg-white"
-            >
-              <div>
-                <span className="inline-block rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-indigo-700">
-                  {tpl.category}
-                </span>
-                <h3 className="mt-2 text-sm font-bold text-slate-900">{tpl.label}</h3>
-                <p className="mt-1 text-xs leading-relaxed text-slate-600">{tpl.tagline}</p>
-              </div>
+      {/* ACTIVE PIPELINES WORKSPACE */}
+      <Surface className="overflow-hidden">
+        {/* Filter & Search Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#efefec] px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                ["all", `All (${pipelines.length})`],
+                ["hiring", "Hiring"],
+                ["client", "Client"],
+                ["vendor", "Vendor"],
+                ["partnership", "Partnership"],
+              ] as const
+            ).map(([k, lbl]) => (
               <button
-                onClick={() => handleInstantiateTemplate(tpl.template_id)}
-                disabled={busyId === tpl.template_id}
-                className="mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-600 hover:text-white disabled:opacity-50"
+                key={k}
+                onClick={() => setCategoryFilter(k)}
+                className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                  categoryFilter === k
+                    ? "bg-[#141413] text-white"
+                    : "text-[#575752] hover:bg-[#f2f2ef] hover:text-[#141413]"
+                }`}
               >
-                <Check className="h-3.5 w-3.5" />
-                {busyId === tpl.template_id ? "Creating..." : "Use Template"}
+                {lbl}
               </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-52">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[#8a8a83]" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter pipelines..."
+                className="h-8 pl-8 text-[12px]"
+              />
             </div>
-          ))}
+            <Select
+              value={modeFilter}
+              onChange={(e) => setModeFilter(e.target.value as "all" | "live" | "shadow")}
+              className="h-8 w-auto text-[12px]"
+            >
+              <option value="all">All Modes</option>
+              <option value="live">Live Only</option>
+              <option value="shadow">Shadow Only</option>
+            </Select>
+          </div>
         </div>
-      </section>
 
-      {/* Active Pipelines List */}
-      <section className="space-y-3">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500">
-          Your Active Pipelines ({pipelines.length})
-        </h2>
-
-        {pipelines.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
-            No pipelines configured yet. Click any 1-click template above to get started instantly!
+        {/* Pipelines Table */}
+        {filteredPipelines.length === 0 ? (
+          <div className="p-8">
+            <EmptyState
+              icon={<GitBranch className="h-5 w-5" />}
+              title={pipelines.length === 0 ? "No pipelines configured" : "No pipelines match your filter"}
+              description={
+                pipelines.length === 0
+                  ? "Deploy a workflow preset below or create a custom pipeline to start screening incoming mail."
+                  : "Try clearing your search or category filter."
+              }
+              action={
+                <Button variant="primary" onClick={openNew}>
+                  <Plus className="h-3.5 w-3.5" />
+                  Create Custom Pipeline
+                </Button>
+              }
+            />
           </div>
         ) : (
-          <div className="grid gap-4 md:grid-cols-2">
-            {pipelines.map((p) => (
+          <div className="divide-y divide-[#efefec]">
+            {filteredPipelines.map((p) => (
               <div
                 key={p.id}
-                className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs"
+                className="flex flex-col gap-4 px-5 py-4 transition-colors hover:bg-[#fbfbfa] lg:flex-row lg:items-center lg:justify-between"
               >
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-base font-bold text-slate-900">{p.name}</h3>
-                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                          {p.category}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500">
-                        Intake Address: <code className="rounded bg-slate-100 px-1.5 py-0.5">{p.intake_email}</code>
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => openEdit(p)}
-                        className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                        title="Edit rules"
-                      >
-                        <Edit3 className="h-4 w-4" />
-                      </button>
-                      <button
-                        onClick={() => handleDelete(p.id)}
-                        disabled={busyId === p.id}
-                        className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        title="Delete pipeline"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* 3-Block Summary */}
-                  <div className="mt-4 grid grid-cols-3 gap-2 text-xs">
-                    <div className="rounded-lg bg-blue-50/70 p-2.5">
-                      <p className="font-bold text-blue-900">Block 1</p>
-                      <p className="mt-0.5 text-[11px] text-blue-700 truncate">
-                        {p.require_document ? p.required_doc_type : "Optional doc"}
-                      </p>
-                    </div>
-                    <div className="rounded-lg bg-indigo-50/70 p-2.5">
-                      <p className="font-bold text-indigo-900">Block 2</p>
-                      <p className="mt-0.5 text-[11px] text-indigo-700">
-                        {p.block2_criteria?.must_haves?.length || 0} must-haves • ≥{p.block2_criteria?.pass_threshold ?? 75}
-                      </p>
-                    </div>
-                    <div className="rounded-lg bg-emerald-50/70 p-2.5">
-                      <p className="font-bold text-emerald-900">Block 3</p>
-                      <p className="mt-0.5 text-[11px] text-emerald-700">
-                        {p.block3_questions?.length || 0} Q&amp;A questions
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Badges */}
-                  <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
-                    {p.calendar_booking_link && (
-                      <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5">
-                        <Calendar className="h-3 w-3 text-emerald-600" /> Auto Calendar Handoff
-                      </span>
-                    )}
+                {/* Left: Name, Category, Intake Email */}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-[14px] font-semibold text-[#141413]">{p.name}</h3>
+                    <span className="rounded border border-[#e6e6e2] bg-[#f7f7f5] px-1.5 py-0.5 text-[10.5px] font-medium capitalize text-[#575752]">
+                      {p.category}
+                    </span>
                     {p.block2_criteria?.blind_screening && (
-                      <span className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-2 py-0.5 text-violet-700">
-                        <Shield className="h-3 w-3" /> Blind Screening
+                      <span className="inline-flex items-center gap-1 rounded border border-[#ddd6fe] bg-[#f5f3ff] px-1.5 py-0.5 text-[10.5px] font-medium text-[#5b21b6]">
+                        <Shield className="h-2.5 w-2.5" /> Blind
                       </span>
                     )}
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5">
-                      GDPR: {p.data_retention_days}d retention
+                    {p.calendar_booking_link && (
+                      <span className="inline-flex items-center gap-1 rounded border border-[#e6e6e2] bg-white px-1.5 py-0.5 text-[10.5px] text-[#575752]">
+                        <Calendar className="h-2.5 w-2.5 text-[#047857]" /> Calendar
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[#7a7a73]">
+                    <span className="font-mono text-[11.5px] text-[#3f3f3a]">{p.intake_email}</span>
+                    <span>·</span>
+                    <span>GDPR {p.data_retention_days}d</span>
+                    <span>·</span>
+                    <span className="font-mono text-[11px] tabular-nums">
+                      Updated {new Date(p.updated_at || p.created_at).toLocaleDateString()}
+                    </span>
+                  </div>
+
+                  {/* Compact Visual 3-Stage Workflow Bar */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1.5 text-[11px] text-[#575752]">
+                    <span className="rounded border border-[#e6e6e2] bg-white px-2 py-0.5">
+                      <strong className="text-[#141413]">B1</strong>{" "}
+                      {p.require_document ? p.required_doc_type : "Optional doc"}
+                    </span>
+                    <ArrowRight className="h-3 w-3 text-[#b8b8b0]" />
+                    <span className="rounded border border-[#e6e6e2] bg-white px-2 py-0.5">
+                      <strong className="text-[#141413]">B2</strong>{" "}
+                      {p.block2_criteria?.must_haves?.length || 0} must-haves (≥
+                      {p.block2_criteria?.pass_threshold ?? 75})
+                    </span>
+                    <ArrowRight className="h-3 w-3 text-[#b8b8b0]" />
+                    <span className="rounded border border-[#e6e6e2] bg-white px-2 py-0.5">
+                      <strong className="text-[#141413]">B3</strong>{" "}
+                      {p.block3_questions?.length || 0} Q&amp;A
+                    </span>
+                    <ArrowRight className="h-3 w-3 text-[#b8b8b0]" />
+                    <span className="rounded border border-[#fde68a] bg-[#fffbeb] px-2 py-0.5 font-medium text-[#92400e]">
+                      Human Gate
                     </span>
                   </div>
                 </div>
 
-                {/* Shadow Mode Toggle Footer */}
-                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
-                  <div className="text-xs text-slate-500">
-                    <strong className="text-slate-900">{p.application_count}</strong> total •{" "}
-                    <strong className="text-amber-700">{p.awaiting_approval_count}</strong> awaiting approval
+                {/* Right: Volume + Mode Toggle + Actions */}
+                <div className="flex flex-wrap items-center gap-4 lg:shrink-0">
+                  <div className="flex items-center gap-4 border-r border-[#efefec] pr-4 text-right font-mono tabular-nums">
+                    <div>
+                      <div className="text-[14px] font-semibold text-[#141413]">
+                        {p.application_count}
+                      </div>
+                      <div className="text-[10.5px] font-sans text-[#8a8a83]">Received</div>
+                    </div>
+                    <div>
+                      <div
+                        className={`text-[14px] font-semibold ${
+                          p.awaiting_approval_count > 0 ? "text-[#b45309]" : "text-[#8a8a83]"
+                        }`}
+                      >
+                        {p.awaiting_approval_count}
+                      </div>
+                      <div className="text-[10.5px] font-sans text-[#8a8a83]">Pending</div>
+                    </div>
                   </div>
+
                   <button
                     onClick={() => toggleShadowMode(p)}
                     disabled={busyId === p.id}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
                       p.shadow_mode
-                        ? "border-indigo-300 bg-indigo-50 text-indigo-700"
-                        : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                        ? "border-[#ddd6fe] bg-[#f5f3ff] text-[#5b21b6] hover:bg-[#ede9fe]"
+                        : "border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46] hover:bg-[#d1fae5]"
                     }`}
+                    title={
+                      p.shadow_mode
+                        ? "Shadow Mode: logs drafts without emailing applicants. Click to go live."
+                        : "Live Auto-Screen: sends real automated follow-ups. Click to switch to Shadow Mode."
+                    }
                   >
-                    {p.shadow_mode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    {p.shadow_mode ? "Shadow Mode ON" : "Live Auto-Screen"}
+                    {p.shadow_mode ? (
+                      <>
+                        <EyeOff className="h-3.5 w-3.5" /> Shadow Mode
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="h-3.5 w-3.5" /> Live Auto-Screen
+                      </>
+                    )}
                   </button>
+
+                  <div className="flex items-center gap-1">
+                    <Button variant="ghost" size="xs" onClick={() => openEdit(p)} title="Edit workflow">
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Edit
+                    </Button>
+                    <button
+                      onClick={() => setDeleteTarget(p)}
+                      disabled={busyId === p.id}
+                      className="rounded-md p-1.5 text-[#8a8a83] transition-colors hover:bg-[#fef2f2] hover:text-[#b91c1c]"
+                      title="Delete pipeline"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}
           </div>
         )}
-      </section>
+      </Surface>
 
-      {/* Pipeline Editor Modal */}
+      {/* WORKFLOW PRESETS (READY-MADE TEMPLATES — REDESIGNED AS ENTERPRISE CATALOG) */}
+      <Surface className="overflow-hidden">
+        <div className="border-b border-[#efefec] px-5 py-4">
+          <h2 className="text-[14px] font-semibold text-[#141413]">Workflow Presets</h2>
+          <p className="mt-0.5 text-[12px] text-[#7a7a73]">
+            Production-ready 3-gate configurations. Each preset pre-populates document checks, scoring rubrics, Q&amp;A prompts, and approval templates.
+          </p>
+        </div>
+
+        <div className="divide-y divide-[#efefec]">
+          {templates.map((tpl) => {
+            const mustCount = tpl.payload.block2_criteria?.must_haves?.length || 0;
+            const qaCount = tpl.payload.block3_questions?.length || 0;
+            return (
+              <div
+                key={tpl.template_id}
+                className="flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-[#fbfbfa] md:flex-row md:items-center md:justify-between"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-[13.5px] font-semibold text-[#141413]">{tpl.label}</h3>
+                    <span className="rounded border border-[#e6e6e2] bg-[#f7f7f5] px-1.5 py-0.5 text-[10.5px] font-medium capitalize text-[#575752]">
+                      {tpl.category}
+                    </span>
+                  </div>
+                  <p className="text-[12.5px] text-[#575752]">{tpl.tagline}</p>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-[11.5px] text-[#7a7a73]">
+                    <span>
+                      <strong className="text-[#3f3f3a]">Stages:</strong> 3 AI Gates + Human Approval
+                    </span>
+                    <span>
+                      <strong className="text-[#3f3f3a]">AI Evaluates:</strong>{" "}
+                      {tpl.payload.required_doc_type}, {mustCount} must-haves, {qaCount} Q&amp;A questions
+                    </span>
+                    <span>
+                      <strong className="text-[#3f3f3a]">Human Gate:</strong> Final reply &amp; calendar invite
+                    </span>
+                  </div>
+                </div>
+
+                <div className="shrink-0">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => handleInstantiateTemplate(tpl)}
+                    disabled={busyId === tpl.template_id}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {busyId === tpl.template_id ? "Deploying..." : "Deploy Preset"}
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Surface>
+
+      {/* TABBED PIPELINE CONFIGURATION MODAL */}
       {showEditor && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#141413]/45 p-4 backdrop-blur-[1px]">
           <form
             onSubmit={handleSave}
-            className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl bg-white shadow-2xl"
+            className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-xl border border-[#e6e6e2] bg-white shadow-2xl"
           >
-            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
-              <h3 className="text-base font-bold text-slate-900">
-                {editingId ? "Edit Pipeline Rules (Blocks 1–3)" : "Create New Screening Pipeline"}
-              </h3>
+            <div className="flex items-center justify-between border-b border-[#e6e6e2] px-6 py-4">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#141413]">
+                  {editingId ? "Configure Pipeline Workflow" : "Create Screening Pipeline"}
+                </h3>
+                <p className="text-[12px] text-[#7a7a73]">
+                  Define routing, document checks, scoring criteria, Q&amp;A prompts, and approval handoff.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowEditor(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+                className="rounded-md p-1 text-[#8a8a83] hover:bg-[#f2f2ef] hover:text-[#141413]"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4 text-xs">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="font-semibold text-slate-700">Pipeline Name *</label>
-                  <input
-                    required
-                    value={form.name}
-                    onChange={(e) => setForm({ ...form, name: e.target.value })}
-                    placeholder="e.g., Senior Backend Engineer"
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">Category</label>
-                  <select
-                    value={form.category}
-                    onChange={(e) => setForm({ ...form, category: e.target.value as Pipeline["category"] })}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                  >
-                    <option value="hiring">Hiring / Jobs</option>
-                    <option value="client">Client / Sales Leads</option>
-                    <option value="vendor">Vendor Pitches</option>
-                    <option value="partnership">Partnerships</option>
-                    <option value="custom">Custom</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">Dedicated Intake Email *</label>
-                  <input
-                    required
-                    value={form.intake_email}
-                    onChange={(e) => setForm({ ...form, intake_email: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">Routing Keywords (comma-separated)</label>
-                  <input
-                    value={form.trigger_keywords}
-                    onChange={(e) => setForm({ ...form, trigger_keywords: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                  />
-                </div>
-              </div>
+            {/* Modal Step Tabs */}
+            <div className="flex gap-1 border-b border-[#efefec] bg-[#fbfbfa] px-6 pt-2">
+              {(
+                [
+                  ["routing", "1. Routing & Doc"],
+                  ["criteria", "2. Criteria (B2)"],
+                  ["qa", "3. Q&A (B3)"],
+                  ["approval", "4. Approval & Safety"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setModalTab(key)}
+                  className={`border-b-2 px-3 py-2 text-[12px] font-medium transition-colors ${
+                    modalTab === key
+                      ? "border-[#141413] text-[#141413]"
+                      : "border-transparent text-[#7a7a73] hover:text-[#141413]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
 
-              {/* Block 1 */}
-              <div className="rounded-xl border border-blue-100 bg-blue-50/40 p-3.5 space-y-2">
-                <p className="font-bold text-blue-900">Block 1 — CV / Document Gate</p>
-                <div className="flex flex-wrap items-center gap-4">
-                  <label className="flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={form.require_document}
-                      onChange={(e) => setForm({ ...form, require_document: e.target.checked })}
-                    />
-                    Require attachment (auto-chase once if missing)
-                  </label>
-                  <label className="flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={form.allow_portfolio_link}
-                      onChange={(e) => setForm({ ...form, allow_portfolio_link: e.target.checked })}
-                    />
-                    Accept readable portfolio link
-                  </label>
-                </div>
-                <input
-                  value={form.required_doc_type}
-                  onChange={(e) => setForm({ ...form, required_doc_type: e.target.value })}
-                  placeholder="Required document label (e.g., CV / Resume)"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
-                />
-              </div>
-
-              {/* Block 2 */}
-              <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 p-3.5 space-y-2.5">
-                <p className="font-bold text-indigo-900">Block 2 — Company Criteria Gate</p>
-                <div className="grid gap-2.5 sm:grid-cols-2">
-                  <div>
-                    <label className="font-semibold text-slate-700">Must-Haves (comma-separated)</label>
-                    <input
-                      value={form.must_haves}
-                      onChange={(e) => setForm({ ...form, must_haves: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
-                    />
-                  </div>
-                  <div>
-                    <label className="font-semibold text-slate-700">Nice-to-Haves (bonus score)</label>
-                    <input
-                      value={form.nice_to_haves}
-                      onChange={(e) => setForm({ ...form, nice_to_haves: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
-                    />
-                  </div>
-                  <div>
-                    <label className="font-semibold text-slate-700">Deal-Breakers (instant disqualify)</label>
-                    <input
-                      value={form.deal_breakers}
-                      onChange={(e) => setForm({ ...form, deal_breakers: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
-                    />
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
+            {/* Modal Form Body */}
+            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+              {modalTab === "routing" && (
+                <div className="space-y-4">
+                  <div className="grid gap-3.5 sm:grid-cols-2">
                     <div>
-                      <label className="font-semibold text-slate-700">Min Yrs</label>
-                      <input
+                      <FieldLabel>Pipeline Name *</FieldLabel>
+                      <Input
+                        required
+                        value={form.name}
+                        onChange={(e) => setForm({ ...form, name: e.target.value })}
+                        placeholder="e.g., Senior Backend Engineer"
+                      />
+                    </div>
+                    <div>
+                      <FieldLabel>Category</FieldLabel>
+                      <Select
+                        value={form.category}
+                        onChange={(e) =>
+                          setForm({ ...form, category: e.target.value as Pipeline["category"] })
+                        }
+                      >
+                        <option value="hiring">Hiring / Jobs</option>
+                        <option value="client">Client / Sales Inquiries</option>
+                        <option value="vendor">Vendor Pitches</option>
+                        <option value="partnership">Partnerships</option>
+                        <option value="custom">Custom</option>
+                      </Select>
+                    </div>
+                    <div>
+                      <FieldLabel>Intake Email Address *</FieldLabel>
+                      <Input
+                        required
+                        value={form.intake_email}
+                        onChange={(e) => setForm({ ...form, intake_email: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <FieldLabel>Routing Keywords (comma-separated)</FieldLabel>
+                      <Input
+                        value={form.trigger_keywords}
+                        onChange={(e) => setForm({ ...form, trigger_keywords: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-[#e6e6e2] bg-[#fbfbfa] p-4 space-y-3">
+                    <div className="text-[12px] font-semibold text-[#141413]">
+                      Block 1 · Document Verification Gate
+                    </div>
+                    <div className="space-y-2 text-[12.5px] text-[#3f3f3a]">
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={form.require_document}
+                          onChange={(e) => setForm({ ...form, require_document: e.target.checked })}
+                        />
+                        Require attachment (sends 1 polite reminder if missing)
+                      </label>
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={form.allow_portfolio_link}
+                          onChange={(e) =>
+                            setForm({ ...form, allow_portfolio_link: e.target.checked })
+                          }
+                        />
+                        Accept readable portfolio / GitHub / LinkedIn link
+                      </label>
+                    </div>
+                    <div>
+                      <FieldLabel>Required Document Label</FieldLabel>
+                      <Input
+                        value={form.required_doc_type}
+                        onChange={(e) => setForm({ ...form, required_doc_type: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {modalTab === "criteria" && (
+                <div className="space-y-4">
+                  <div className="grid gap-3.5 sm:grid-cols-2">
+                    <div>
+                      <FieldLabel hint="Hard requirement">Must-Haves (comma-separated)</FieldLabel>
+                      <Input
+                        value={form.must_haves}
+                        onChange={(e) => setForm({ ...form, must_haves: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <FieldLabel hint="Bonus points">Nice-to-Haves (comma-separated)</FieldLabel>
+                      <Input
+                        value={form.nice_to_haves}
+                        onChange={(e) => setForm({ ...form, nice_to_haves: e.target.value })}
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <FieldLabel hint="Instant disqualify">Deal-Breakers (comma-separated)</FieldLabel>
+                      <Input
+                        value={form.deal_breakers}
+                        onChange={(e) => setForm({ ...form, deal_breakers: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3">
+                    <div>
+                      <FieldLabel>Min Experience (Yrs)</FieldLabel>
+                      <Input
                         type="number"
                         step="0.5"
                         value={form.minimum_experience_years}
-                        onChange={(e) => setForm({ ...form, minimum_experience_years: Number(e.target.value) })}
-                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5"
+                        onChange={(e) =>
+                          setForm({ ...form, minimum_experience_years: Number(e.target.value) })
+                        }
                       />
                     </div>
                     <div>
-                      <label className="font-semibold text-slate-700">Pass ≥</label>
-                      <input
+                      <FieldLabel>Pass Threshold (≥)</FieldLabel>
+                      <Input
                         type="number"
                         value={form.pass_threshold}
                         onChange={(e) => setForm({ ...form, pass_threshold: Number(e.target.value) })}
-                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5"
                       />
                     </div>
                     <div>
-                      <label className="font-semibold text-slate-700">Maybe ≥</label>
-                      <input
+                      <FieldLabel>Borderline (≥)</FieldLabel>
+                      <Input
                         type="number"
                         value={form.borderline_threshold}
-                        onChange={(e) => setForm({ ...form, borderline_threshold: Number(e.target.value) })}
-                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5"
+                        onChange={(e) =>
+                          setForm({ ...form, borderline_threshold: Number(e.target.value) })
+                        }
                       />
                     </div>
                   </div>
-                </div>
-                <label className="flex items-center gap-2 pt-1 font-medium text-indigo-900">
-                  <input
-                    type="checkbox"
-                    checked={form.blind_screening}
-                    onChange={(e) => setForm({ ...form, blind_screening: e.target.checked })}
-                  />
-                  Enable Blind Screening (strip name, email, phone &amp; location during Block 2 scoring)
-                </label>
-              </div>
 
-              {/* Block 3 */}
-              <div className="rounded-xl border border-emerald-100 bg-emerald-50/40 p-3.5 space-y-2">
-                <p className="font-bold text-emerald-900">
-                  Block 3 — Automated Q&amp;A Questions (one per line: Question | Expected Criteria)
-                </p>
-                <textarea
-                  rows={4}
-                  value={form.questionsText}
-                  onChange={(e) => setForm({ ...form, questionsText: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 bg-white p-2.5 font-mono text-[11px]"
-                />
-              </div>
-
-              {/* Final Stage & Safety */}
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="font-semibold text-slate-700">Calendar Booking Link (Auto-Handoff)</label>
-                  <input
-                    value={form.calendar_booking_link}
-                    onChange={(e) => setForm({ ...form, calendar_booking_link: e.target.value })}
-                    placeholder="https://cal.com/company/30min"
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5"
-                  />
-                </div>
-                <div>
-                  <label className="font-semibold text-slate-700">GDPR Data Retention (Days)</label>
-                  <input
-                    type="number"
-                    value={form.data_retention_days}
-                    onChange={(e) => setForm({ ...form, data_retention_days: Number(e.target.value) })}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="font-semibold text-slate-700">Approval Email Template</label>
-                  <textarea
-                    rows={4}
-                    value={form.approval_email_template}
-                    onChange={(e) => setForm({ ...form, approval_email_template: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-slate-300 p-2.5 font-mono text-[11px]"
-                  />
-                </div>
-                <div className="sm:col-span-2 flex flex-wrap gap-4">
-                  <label className="flex items-center gap-2 font-medium text-indigo-800">
+                  <label className="flex items-center gap-2 rounded-lg border border-[#e6e6e2] bg-[#fbfbfa] px-3.5 py-2.5 text-[12.5px] font-medium text-[#141413]">
                     <input
                       type="checkbox"
-                      checked={form.shadow_mode}
-                      onChange={(e) => setForm({ ...form, shadow_mode: e.target.checked })}
+                      checked={form.blind_screening}
+                      onChange={(e) => setForm({ ...form, blind_screening: e.target.checked })}
                     />
-                    Shadow Mode (Safe Test Week — never email externally)
-                  </label>
-                  <label className="flex items-center gap-2 font-medium text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={form.auto_reject_fails}
-                      onChange={(e) => setForm({ ...form, auto_reject_fails: e.target.checked })}
-                    />
-                    Auto-send polite rejection to clear Block 2 fails
+                    Enable Blind Screening (redact name, email, phone &amp; location before Block 2 scoring)
                   </label>
                 </div>
-              </div>
+              )}
+
+              {modalTab === "qa" && (
+                <div className="space-y-4">
+                  <div>
+                    <FieldLabel hint="Format: Question | Expected criteria (1 per line)">
+                      Block 3 Screening Questions
+                    </FieldLabel>
+                    <Textarea
+                      rows={6}
+                      value={form.questionsText}
+                      onChange={(e) => setForm({ ...form, questionsText: e.target.value })}
+                      className="font-mono text-[12px]"
+                    />
+                  </div>
+                  <div className="w-44">
+                    <FieldLabel>Q&amp;A Pass Score (0–100)</FieldLabel>
+                    <Input
+                      type="number"
+                      value={form.qa_pass_threshold}
+                      onChange={(e) =>
+                        setForm({ ...form, qa_pass_threshold: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+
+              {modalTab === "approval" && (
+                <div className="space-y-4">
+                  <div className="grid gap-3.5 sm:grid-cols-2">
+                    <div>
+                      <FieldLabel>Calendar Booking Link</FieldLabel>
+                      <Input
+                        value={form.calendar_booking_link}
+                        onChange={(e) =>
+                          setForm({ ...form, calendar_booking_link: e.target.value })
+                        }
+                        placeholder="https://cal.com/company/30min"
+                      />
+                    </div>
+                    <div>
+                      <FieldLabel>GDPR Retention (Days)</FieldLabel>
+                      <Input
+                        type="number"
+                        value={form.data_retention_days}
+                        onChange={(e) =>
+                          setForm({ ...form, data_retention_days: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <FieldLabel>Approval Email Subject</FieldLabel>
+                    <Input
+                      value={form.approval_email_subject}
+                      onChange={(e) =>
+                        setForm({ ...form, approval_email_subject: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel hint="Supports {sender_name}, {pipeline_name}, {calendar_section}">
+                      Approval Email Template
+                    </FieldLabel>
+                    <Textarea
+                      rows={5}
+                      value={form.approval_email_template}
+                      onChange={(e) =>
+                        setForm({ ...form, approval_email_template: e.target.value })
+                      }
+                      className="font-mono text-[12px]"
+                    />
+                  </div>
+                  <div className="space-y-2 rounded-lg border border-[#e6e6e2] bg-[#fbfbfa] p-3.5 text-[12.5px] text-[#3f3f3a]">
+                    <label className="flex items-center gap-2 font-medium text-[#141413]">
+                      <input
+                        type="checkbox"
+                        checked={form.shadow_mode}
+                        onChange={(e) => setForm({ ...form, shadow_mode: e.target.checked })}
+                      />
+                      Shadow Mode (dry run — log AI replies in dashboard without emailing externally)
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={form.auto_reject_fails}
+                        onChange={(e) => setForm({ ...form, auto_reject_fails: e.target.checked })}
+                      />
+                      Auto-send polite decline email to clear Block 2 fails
+                    </label>
+                  </div>
+                </div>
+              )}
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-slate-200 px-6 py-3">
-              <button
-                type="button"
-                onClick={() => setShowEditor(false)}
-                className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={busyId === "save"}
-                className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-              >
-                {busyId === "save" ? "Saving..." : editingId ? "Update Pipeline" : "Create Pipeline"}
-              </button>
+            <div className="flex items-center justify-between border-t border-[#e6e6e2] bg-[#fbfbfa] px-6 py-3.5">
+              <span className="text-[11.5px] text-[#8a8a83]">
+                Changes take effect immediately for new incoming emails.
+              </span>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="secondary" onClick={() => setShowEditor(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" variant="primary" disabled={busyId === "save"}>
+                  {busyId === "save"
+                    ? "Saving..."
+                    : editingId
+                    ? "Save Changes"
+                    : "Create Pipeline"}
+                </Button>
+              </div>
             </div>
           </form>
         </div>
       )}
+
+      {/* Delete Confirmation Dialog */}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title={`Delete "${deleteTarget?.name}"?`}
+        description="This permanently deletes the pipeline configuration and all applications associated with it. This action cannot be undone."
+        confirmLabel="Delete Pipeline"
+        confirmVariant="danger"
+        busy={busyId === deleteTarget?.id}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={confirmDelete}
+      />
     </div>
   );
 }

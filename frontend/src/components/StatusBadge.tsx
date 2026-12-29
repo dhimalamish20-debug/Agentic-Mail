@@ -1,61 +1,76 @@
 "use client";
 
-import { CheckCircle2, Clock, AlertTriangle, XCircle, ShieldAlert } from "lucide-react";
+import { ShieldAlert } from "lucide-react";
 
-const STATE_STYLES: Record<string, { label: string; classes: string }> = {
+const STATE_CONFIG: Record<string, { label: string; dot: string; badge: string }> = {
   AWAITING_HUMAN_APPROVAL: {
-    label: "Waiting for Approval",
-    classes: "bg-amber-50 text-amber-800 border-amber-200",
+    label: "Awaiting Approval",
+    dot: "bg-[#d97706]",
+    badge: "bg-[#fffbeb] text-[#92400e] border-[#fde68a]",
   },
   APPROVED_AND_SENT: {
     label: "Approved & Sent",
-    classes: "bg-emerald-50 text-emerald-800 border-emerald-200",
+    dot: "bg-[#059669]",
+    badge: "bg-[#ecfdf5] text-[#065f46] border-[#a7f3d0]",
   },
   BLOCK3_QA_SENT: {
-    label: "Block 3: Q&A Sent",
-    classes: "bg-sky-50 text-sky-800 border-sky-200",
+    label: "Q&A Follow-Up",
+    dot: "bg-[#2563eb]",
+    badge: "bg-[#eff6ff] text-[#1e40af] border-[#bfdbfe]",
   },
   WAITING_FOR_CV: {
     label: "Waiting for CV",
-    classes: "bg-orange-50 text-orange-800 border-orange-200",
+    dot: "bg-[#ea580c]",
+    badge: "bg-[#fff7ed] text-[#9a3412] border-[#fed7aa]",
   },
   BLOCK2_BORDERLINE: {
-    label: "Borderline / Maybe",
-    classes: "bg-violet-50 text-violet-800 border-violet-200",
+    label: "Borderline",
+    dot: "bg-[#7c3aed]",
+    badge: "bg-[#f5f3ff] text-[#5b21b6] border-[#ddd6fe]",
   },
   BLOCK2_REJECTED: {
-    label: "Screened Out (Block 2)",
-    classes: "bg-rose-50 text-rose-800 border-rose-200",
+    label: "Screened Out (B2)",
+    dot: "bg-[#dc2626]",
+    badge: "bg-[#fef2f2] text-[#991b1b] border-[#fecaca]",
   },
   BLOCK3_REJECTED: {
     label: "Screened Out (Q&A)",
-    classes: "bg-rose-50 text-rose-800 border-rose-200",
+    dot: "bg-[#dc2626]",
+    badge: "bg-[#fef2f2] text-[#991b1b] border-[#fecaca]",
   },
   HUMAN_REJECTED: {
-    label: "Rejected by Manager",
-    classes: "bg-slate-100 text-slate-700 border-slate-200",
+    label: "Rejected",
+    dot: "bg-[#71717a]",
+    badge: "bg-[#f4f4f5] text-[#3f3f46] border-[#e4e4e7]",
   },
   BLOCK1_PARSED: {
-    label: "Block 1 Parsed",
-    classes: "bg-blue-50 text-blue-800 border-blue-200",
+    label: "Doc Parsed",
+    dot: "bg-[#2563eb]",
+    badge: "bg-[#eff6ff] text-[#1e40af] border-[#bfdbfe]",
   },
   BLOCK2_PASSED: {
-    label: "Block 2 Passed",
-    classes: "bg-indigo-50 text-indigo-800 border-indigo-200",
+    label: "Criteria Passed",
+    dot: "bg-[#059669]",
+    badge: "bg-[#ecfdf5] text-[#065f46] border-[#a7f3d0]",
   },
   RECEIVED: {
     label: "Received",
-    classes: "bg-slate-100 text-slate-700 border-slate-200",
+    dot: "bg-[#71717a]",
+    badge: "bg-[#f4f4f5] text-[#3f3f46] border-[#e4e4e7]",
   },
 };
 
 export function StateBadge({ state }: { state: string }) {
-  const cfg = STATE_STYLES[state] || {
-    label: state,
-    classes: "bg-slate-100 text-slate-700 border-slate-200",
+  const cfg = STATE_CONFIG[state] || {
+    label: state.replace(/_/g, " "),
+    dot: "bg-[#71717a]",
+    badge: "bg-[#f4f4f5] text-[#3f3f46] border-[#e4e4e7]",
   };
   return (
-    <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${cfg.classes}`}>
+    <span
+      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${cfg.badge}`}
+    >
+      <span className={`h-1.5 w-1.5 rounded-full ${cfg.dot}`} />
       {cfg.label}
     </span>
   );
@@ -64,20 +79,24 @@ export function StateBadge({ state }: { state: string }) {
 export function ScorePill({ score }: { score?: number | null }) {
   if (score === null || score === undefined) {
     return (
-      <span className="inline-flex items-center rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-500">
-        Pending
+      <span className="inline-flex items-center rounded-md border border-[#e6e6e2] bg-[#f7f7f5] px-2 py-0.5 font-mono text-[11px] font-medium text-[#8a8a83] tabular-nums">
+        —
       </span>
     );
   }
-  const color =
+  const styles =
     score >= 80
-      ? "bg-emerald-600 text-white"
+      ? "border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]"
       : score >= 65
-      ? "bg-amber-500 text-white"
-      : "bg-rose-600 text-white";
+      ? "border-[#fde68a] bg-[#fffbeb] text-[#92400e]"
+      : "border-[#fecaca] bg-[#fef2f2] text-[#991b1b]";
+
   return (
-    <span className={`inline-flex items-center rounded-lg px-2.5 py-1 text-xs font-bold tracking-tight ${color}`}>
-      {score}/100
+    <span
+      className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${styles}`}
+    >
+      {score}
+      <span className="opacity-55">/100</span>
     </span>
   );
 }
@@ -87,55 +106,55 @@ export function BlockChecklist({
   b2,
   b3,
   state,
+  compact = false,
 }: {
   b1: boolean;
   b2: boolean;
   b3: boolean;
   state: string;
+  compact?: boolean;
 }) {
-  const items = [
-    { label: "B1 Doc", passed: b1, waiting: state === "WAITING_FOR_CV", failed: false },
+  const stages = [
+    { key: "B1", label: "Doc", passed: b1, active: state === "WAITING_FOR_CV", failed: false },
     {
-      label: "B2 Criteria",
+      key: "B2",
+      label: "Criteria",
       passed: b2,
-      waiting: state === "BLOCK2_BORDERLINE",
+      active: state === "BLOCK2_BORDERLINE",
       failed: state === "BLOCK2_REJECTED",
     },
     {
-      label: "B3 Q&A",
+      key: "B3",
+      label: "Q&A",
       passed: b3,
-      waiting: state === "BLOCK3_QA_SENT",
+      active: state === "BLOCK3_QA_SENT",
       failed: state === "BLOCK3_REJECTED",
     },
   ];
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      {items.map((item) => (
-        <span
-          key={item.label}
-          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium ${
-            item.passed
-              ? "bg-emerald-50 text-emerald-700"
-              : item.failed
-              ? "bg-rose-50 text-rose-700"
-              : item.waiting
-              ? "bg-amber-50 text-amber-700"
-              : "bg-slate-100 text-slate-500"
-          }`}
-        >
-          {item.passed ? (
-            <CheckCircle2 className="h-3.5 w-3.5" />
-          ) : item.failed ? (
-            <XCircle className="h-3.5 w-3.5" />
-          ) : item.waiting ? (
-            <Clock className="h-3.5 w-3.5" />
-          ) : (
-            <AlertTriangle className="h-3.5 w-3.5 opacity-40" />
-          )}
-          {item.label}
-        </span>
-      ))}
+    <div className="inline-flex items-center gap-1">
+      {stages.map((s) => {
+        const cls = s.passed
+          ? "border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]"
+          : s.failed
+          ? "border-[#fecaca] bg-[#fef2f2] text-[#991b1b]"
+          : s.active
+          ? "border-[#fde68a] bg-[#fffbeb] text-[#92400e]"
+          : "border-[#e6e6e2] bg-[#f7f7f5] text-[#8a8a83]";
+        return (
+          <span
+            key={s.key}
+            title={`${s.key} ${s.label}: ${
+              s.passed ? "Passed" : s.failed ? "Failed" : s.active ? "In Progress" : "Pending"
+            }`}
+            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] font-medium ${cls}`}
+          >
+            <span>{s.passed ? "✓" : s.failed ? "×" : s.active ? "•" : "○"}</span>
+            <span>{compact ? s.key : `${s.key} ${s.label}`}</span>
+          </span>
+        );
+      })}
     </div>
   );
 }
@@ -144,10 +163,10 @@ export function InjectionAlertBadge({ notes }: { notes?: string | null }) {
   return (
     <span
       title={notes || "Suspicious instruction-like text detected inside untrusted document"}
-      className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700"
+      className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2 py-0.5 text-[11px] font-medium text-[#b91c1c]"
     >
-      <ShieldAlert className="h-3.5 w-3.5" />
-      Prompt Injection Flagged
+      <ShieldAlert className="h-3 w-3" />
+      Injection Flagged
     </span>
   );
 }

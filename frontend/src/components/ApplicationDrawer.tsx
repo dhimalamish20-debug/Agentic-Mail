@@ -50,19 +50,27 @@ export function ApplicationDrawer({ applicationId, onClose, onUpdated }: Props) 
 
   useEffect(() => {
     if (!applicationId) return;
-    setLoading(true);
-    setError(null);
-    setEditMode(false);
-    setOneClickLinks(null);
+    let active = true;
     api
       .getApplication(applicationId)
       .then((data) => {
+        if (!active) return;
         setDetail(data);
         setDraftSubject(data.pre_drafted_subject || "");
         setDraftBody(data.pre_drafted_reply || "");
+        setError(null);
+        setEditMode(false);
+        setOneClickLinks(null);
       })
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (active) setError(e.message);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [applicationId]);
 
   if (!applicationId) return null;

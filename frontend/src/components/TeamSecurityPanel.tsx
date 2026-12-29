@@ -1,416 +1,271 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import {
-  Users,
-  UserPlus,
-  Copy,
-  Check,
-  KeyRound,
-  ShieldCheck,
-  RefreshCw,
-  UserX,
-  UserCheck,
-} from "lucide-react";
-import { api, AuthUser, SecuritySettings, TeamInvite } from "@/lib/api";
+import { Check, Copy, UserCheck, UserPlus, Users, UserX } from "lucide-react";
+import { api, AuthUser, TeamInvite } from "@/lib/api";
+import { Button, FieldLabel, Input, PageHeader, Select, Surface } from "./ui/Primitives";
 
 interface Props {
   currentUser: AuthUser;
-  onUpdated: () => void;
+  onToast: (type: "success" | "error" | "info", message: string) => void;
 }
 
-export function TeamSecurityPanel({ currentUser, onUpdated }: Props) {
+export function TeamSecurityPanel({ currentUser, onToast }: Props) {
   const isAdmin = currentUser.role === "admin";
 
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [invites, setInvites] = useState<TeamInvite[]>([]);
-  const [secSettings, setSecSettings] = useState<SecuritySettings | null>(null);
-
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"admin" | "reviewer">("reviewer");
-  const [copiedId, setCopiedId] = useState<number | string | null>(null);
-
-  // AI & Webhook Settings
-  const [llmProvider, setLlmProvider] = useState<"auto" | "gemini" | "openai" | "local">("auto");
-  const [geminiKey, setGeminiKey] = useState("");
-  const [openaiKey, setOpenaiKey] = useState("");
-  const [brevoKey, setBrevoKey] = useState("");
-  const [resendKey, setResendKey] = useState("");
-  const [emailFrom, setEmailFrom] = useState("");
-  const [slackWebhook, setSlackWebhook] = useState("");
-
+  const [copiedId, setCopiedId] = useState<number | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   async function refresh() {
     const uList = await api.listUsers();
     setUsers(uList);
     if (isAdmin) {
-      const [invList, sec] = await Promise.all([api.listInvites(), api.getSecuritySettings()]);
+      const invList = await api.listInvites();
       setInvites(invList);
-      setSecSettings(sec);
-      setLlmProvider((sec.llm_provider as "auto" | "gemini" | "openai" | "local") || "auto");
     }
   }
 
   useEffect(() => {
-    refresh().catch(() => {});
-  }, [isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
+    let active = true;
+    api
+      .listUsers()
+      .then((uList) => {
+        if (active) setUsers(uList);
+      })
+      .catch(() => {});
+    if (isAdmin) {
+      api
+        .listInvites()
+        .then((invList) => {
+          if (active) setInvites(invList);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [isAdmin]);
 
-  function copyText(text: string, id: number | string) {
-    navigator.clipboard.writeText(text);
+  function copyLink(url: string, id: number) {
+    navigator.clipboard.writeText(url);
     setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+    setTimeout(() => setCopiedId(null), 1800);
   }
 
   async function handleInvite(e: React.FormEvent) {
     e.preventDefault();
     setBusy("invite");
-    setFeedback(null);
     try {
       const created = await api.createInvite({ email: inviteEmail, role: inviteRole });
       setInviteEmail("");
-      setFeedback({
-        type: "success",
-        text: `Invite link generated for ${created.email}! Copy and send it privately to your co-founder.`,
-      });
+      onToast("success", `Single-use invite link created for ${created.email}.`);
       await refresh();
     } catch (err: unknown) {
-      setFeedback({ type: "error", text: err instanceof Error ? err.message : "Failed to create invite" });
+      onToast("error", err instanceof Error ? err.message : "Failed to create invite");
     } finally {
       setBusy(null);
     }
   }
 
-  async function handleToggleUser(userId: number) {
-    setBusy(`user-${userId}`);
+  async function handleToggleUser(u: AuthUser) {
+    setBusy(`user-${u.id}`);
     try {
-      await api.toggleUserActive(userId);
+      await api.toggleUserActive(u.id);
+      onToast("info", `${u.full_name} access ${u.is_active ? "revoked" : "restored"}.`);
       await refresh();
     } catch (err: unknown) {
-      setFeedback({ type: "error", text: err instanceof Error ? err.message : "Failed to update user" });
+      onToast("error", err instanceof Error ? err.message : "Failed to update user");
     } finally {
       setBusy(null);
     }
   }
 
-  async function handleSaveAI(e: React.FormEvent, rotateWebhook = false) {
-    e.preventDefault();
-    setBusy("ai");
-    setFeedback(null);
-    try {
-      const res = await api.updateAISettings({
-        llm_provider: llmProvider,
-        gemini_api_key: geminiKey || undefined,
-        openai_api_key: openaiKey || undefined,
-        brevo_api_key: brevoKey || undefined,
-        resend_api_key: resendKey || undefined,
-        email_from_address: emailFrom || undefined,
-        slack_webhook_url: slackWebhook || undefined,
-        rotate_webhook_secret: rotateWebhook,
-      });
-      setGeminiKey("");
-      setOpenaiKey("");
-      setBrevoKey("");
-      setResendKey("");
-      setFeedback({ type: "success", text: res.message });
-      await refresh();
-      onUpdated();
-    } catch (err: unknown) {
-      setFeedback({ type: "error", text: err instanceof Error ? err.message : "Failed to save settings" });
-    } finally {
-      setBusy(null);
-    }
-  }
+  const pendingInvites = invites.filter((i) => !i.used);
 
   return (
     <div className="space-y-6">
-      {feedback && (
-        <div
-          className={`rounded-xl border px-4 py-3 text-xs font-medium ${
-            feedback.type === "success"
-              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-              : "border-rose-200 bg-rose-50 text-rose-800"
-          }`}
-        >
-          {feedback.text}
-        </div>
-      )}
+      <PageHeader
+        title="Team & Security"
+        description="Invite-only workspace access control. Public registration is permanently disabled."
+      />
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        {/* Invite-Only Team Management */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
-          <div>
-            <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-              <Users className="h-5 w-5 text-indigo-600" />
-              Co-Founders &amp; Team Access (Invite-Only)
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Public registration is permanently disabled. Only invited team members can view CVs or approve emails.
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* Left 7 cols: Team Member Directory */}
+        <div className="lg:col-span-7">
+          <Surface className="overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[#efefec] px-5 py-3.5">
+              <h2 className="flex items-center gap-2 text-[14px] font-semibold text-[#141413]">
+                <Users className="h-4 w-4 text-[#575752]" />
+                Workspace Members ({users.length})
+              </h2>
+              <span className="rounded-md border border-[#a7f3d0] bg-[#ecfdf5] px-2 py-0.5 text-[11px] font-medium text-[#065f46]">
+                Invite-Only Active
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[12.5px]">
+                <thead className="border-b border-[#efefec] bg-[#fbfbfa] text-[11px] font-medium uppercase tracking-[0.04em] text-[#8a8a83]">
+                  <tr>
+                    <th className="px-5 py-2.5">Member</th>
+                    <th className="px-3 py-2.5">Role</th>
+                    <th className="px-3 py-2.5">Status</th>
+                    <th className="px-5 py-2.5 text-right">Access</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#efefec]">
+                  {users.map((u) => (
+                    <tr key={u.id} className="hover:bg-[#fbfbfa]">
+                      <td className="px-5 py-3">
+                        <div className="font-medium text-[#141413]">
+                          {u.full_name}{" "}
+                          {u.id === currentUser.id && (
+                            <span className="text-[11px] text-[#8a8a83]">(You)</span>
+                          )}
+                        </div>
+                        <div className="text-[11.5px] text-[#7a7a73]">{u.email}</div>
+                      </td>
+                      <td className="px-3 py-3">
+                        <span className="rounded border border-[#e6e6e2] bg-[#f7f7f5] px-2 py-0.5 text-[11px] font-medium capitalize text-[#3f3f3a]">
+                          {u.role}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3">
+                        {u.is_active ? (
+                          <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#047857]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" /> Active
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#b91c1c]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-[#dc2626]" /> Revoked
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        {isAdmin && u.id !== currentUser.id ? (
+                          <Button
+                            variant={u.is_active ? "danger" : "secondary"}
+                            size="xs"
+                            disabled={busy === `user-${u.id}`}
+                            onClick={() => handleToggleUser(u)}
+                          >
+                            {u.is_active ? (
+                              <>
+                                <UserX className="h-3 w-3" /> Revoke
+                              </>
+                            ) : (
+                              <>
+                                <UserCheck className="h-3 w-3" /> Restore
+                              </>
+                            )}
+                          </Button>
+                        ) : (
+                          <span className="text-[11px] text-[#8a8a83]">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Surface>
+        </div>
+
+        {/* Right 5 cols: Invite Generator + Active Invite Links */}
+        <div className="space-y-6 lg:col-span-5">
+          <Surface className="p-5">
+            <h2 className="text-[14px] font-semibold text-[#141413]">Invite Co-Founder or Reviewer</h2>
+            <p className="mt-0.5 text-[12px] text-[#7a7a73]">
+              Generates a single-use, 7-day expiring link scoped to the invited email address.
             </p>
-          </div>
+
+            {!isAdmin ? (
+              <p className="mt-4 rounded-lg border border-[#e6e6e2] bg-[#fbfbfa] p-4 text-[12px] text-[#7a7a73]">
+                Only Admin accounts can generate team invitations.
+              </p>
+            ) : (
+              <form onSubmit={handleInvite} className="mt-4 space-y-3.5">
+                <div>
+                  <FieldLabel>Work Email *</FieldLabel>
+                  <Input
+                    required
+                    type="email"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="cofounder@company.com"
+                  />
+                </div>
+                <div>
+                  <FieldLabel>Workspace Role</FieldLabel>
+                  <Select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as "admin" | "reviewer")}
+                  >
+                    <option value="reviewer">Reviewer (Approve, Edit &amp; Reject candidates)</option>
+                    <option value="admin">Admin (Full settings, billing, team &amp; GDPR control)</option>
+                  </Select>
+                </div>
+                <Button type="submit" variant="primary" size="md" disabled={busy === "invite"}>
+                  <UserPlus className="h-3.5 w-3.5" />
+                  {busy === "invite" ? "Generating..." : "Create Invite Link"}
+                </Button>
+              </form>
+            )}
+          </Surface>
 
           {isAdmin && (
-            <form onSubmit={handleInvite} className="flex flex-wrap gap-2 rounded-xl bg-slate-50 p-3 text-xs">
-              <input
-                required
-                type="email"
-                value={inviteEmail}
-                onChange={(e) => setInviteEmail(e.target.value)}
-                placeholder="cofounder@yourstartup.com"
-                className="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-2"
-              />
-              <select
-                value={inviteRole}
-                onChange={(e) => setInviteRole(e.target.value as "admin" | "reviewer")}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-2"
-              >
-                <option value="reviewer">Reviewer (Approve/Reject)</option>
-                <option value="admin">Admin (Full Control)</option>
-              </select>
-              <button
-                type="submit"
-                disabled={busy === "invite"}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-              >
-                <UserPlus className="h-3.5 w-3.5" />
-                Generate Invite Link
-              </button>
-            </form>
-          )}
-
-          {/* Active Team Members */}
-          <div className="space-y-2 text-xs">
-            <p className="text-[11px] font-bold uppercase text-slate-500">Team Members ({users.length})</p>
-            {users.map((u) => (
-              <div
-                key={u.id}
-                className="flex items-center justify-between rounded-xl border border-slate-200 px-3.5 py-2.5"
-              >
-                <div>
-                  <p className="font-bold text-slate-900">
-                    {u.full_name}{" "}
-                    <span className="ml-1 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold uppercase text-indigo-700">
-                      {u.role}
-                    </span>
-                    {!u.is_active && (
-                      <span className="ml-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-rose-700">
-                        Revoked
-                      </span>
-                    )}
-                  </p>
-                  <p className="text-[11px] text-slate-500">{u.email}</p>
+            <Surface className="overflow-hidden">
+              <div className="border-b border-[#efefec] px-5 py-3.5">
+                <h3 className="text-[13.5px] font-semibold text-[#141413]">
+                  Pending Invitations ({pendingInvites.length})
+                </h3>
+              </div>
+              {pendingInvites.length === 0 ? (
+                <div className="px-5 py-8 text-center text-[12px] text-[#8a8a83]">
+                  No unused invite links right now.
                 </div>
-                {isAdmin && u.id !== currentUser.id && (
-                  <button
-                    onClick={() => handleToggleUser(u.id)}
-                    disabled={busy === `user-${u.id}`}
-                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${
-                      u.is_active
-                        ? "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
-                        : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                    }`}
-                  >
-                    {u.is_active ? <UserX className="h-3 w-3" /> : <UserCheck className="h-3 w-3" />}
-                    {u.is_active ? "Revoke" : "Restore"}
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-
-          {/* Pending Invite Links */}
-          {isAdmin && invites.filter((i) => !i.used).length > 0 && (
-            <div className="space-y-2 pt-2 text-xs">
-              <p className="text-[11px] font-bold uppercase text-slate-500">Active Invite Links</p>
-              {invites
-                .filter((i) => !i.used)
-                .map((inv) => (
-                  <div
-                    key={inv.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-indigo-100 bg-indigo-50/40 px-3 py-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-semibold text-slate-800 truncate">
-                        {inv.email} ({inv.role})
-                      </p>
-                      <code className="block truncate text-[10px] text-indigo-700">{inv.invite_url}</code>
-                    </div>
-                    <button
-                      onClick={() => copyText(inv.invite_url, inv.id)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white border border-indigo-200 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+              ) : (
+                <div className="divide-y divide-[#efefec]">
+                  {pendingInvites.map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="flex items-center justify-between gap-2 px-5 py-3 text-[12px]"
                     >
-                      {copiedId === inv.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                      {copiedId === inv.id ? "Copied" : "Copy Link"}
-                    </button>
-                  </div>
-                ))}
-            </div>
-          )}
-        </section>
-
-        {/* Admin-Only AI Key & Webhook Secret Panel */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
-          <div>
-            <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-              <KeyRound className="h-5 w-5 text-emerald-600" />
-              AI Engine Keys &amp; Webhook Security
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Saved privately into your server&apos;s gitignored <code className="rounded bg-slate-100 px-1">.env</code> — never exposed in GitHub.
-            </p>
-          </div>
-
-          {!isAdmin ? (
-            <p className="rounded-xl bg-slate-50 p-6 text-center text-xs text-slate-500">
-              Only Admin accounts can modify AI API keys and webhook secrets.
-            </p>
-          ) : (
-            <form onSubmit={(e) => handleSaveAI(e, false)} className="space-y-3 text-xs">
-              <div>
-                <label className="font-semibold text-slate-700">AI Provider Mode</label>
-                <select
-                  value={llmProvider}
-                  onChange={(e) => setLlmProvider(e.target.value as "auto" | "gemini" | "openai" | "local")}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                >
-                  <option value="auto">Auto (Gemini → OpenAI → Local fallback)</option>
-                  <option value="gemini">Google Gemini (Recommended)</option>
-                  <option value="openai">OpenAI (GPT-4o / 4o-mini)</option>
-                  <option value="local">Local Deterministic (Free / Offline)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="flex items-center justify-between font-semibold text-slate-700">
-                  <span>Gemini API Key</span>
-                  <span className={secSettings?.gemini_configured ? "text-emerald-600" : "text-slate-400"}>
-                    {secSettings?.gemini_configured ? "✓ Key Saved" : "Not set"}
-                  </span>
-                </label>
-                <input
-                  type="password"
-                  value={geminiKey}
-                  onChange={(e) => setGeminiKey(e.target.value)}
-                  placeholder="AIzaSy... (leave blank to keep existing)"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-
-              <div>
-                <label className="flex items-center justify-between font-semibold text-slate-700">
-                  <span>OpenAI API Key (Optional)</span>
-                  <span className={secSettings?.openai_configured ? "text-emerald-600" : "text-slate-400"}>
-                    {secSettings?.openai_configured ? "✓ Key Saved" : "Not set"}
-                  </span>
-                </label>
-                <input
-                  type="password"
-                  value={openaiKey}
-                  onChange={(e) => setOpenaiKey(e.target.value)}
-                  placeholder="sk-... (leave blank to keep existing)"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-
-              <div>
-                <label className="flex items-center justify-between font-semibold text-slate-700">
-                  <span>Brevo API Key (Best for Gmail on Render — 300 free emails/day, no domain needed)</span>
-                  <span className={secSettings?.brevo_configured ? "text-emerald-600" : "text-slate-400"}>
-                    {secSettings?.brevo_configured ? "✓ Key Saved" : "Not set"}
-                  </span>
-                </label>
-                <input
-                  type="password"
-                  value={brevoKey}
-                  onChange={(e) => setBrevoKey(e.target.value)}
-                  placeholder="xkeysib-... (free at brevo.com — sends from your verified Gmail over HTTPS)"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-
-              <div>
-                <label className="flex items-center justify-between font-semibold text-slate-700">
-                  <span>Resend API Key (Optional — best when you have a custom domain)</span>
-                  <span className={secSettings?.resend_configured ? "text-emerald-600" : "text-slate-400"}>
-                    {secSettings?.resend_configured ? "✓ Key Saved" : "Not set"}
-                  </span>
-                </label>
-                <input
-                  type="password"
-                  value={resendKey}
-                  onChange={(e) => setResendKey(e.target.value)}
-                  placeholder="re_... (free 3,000 emails/mo at resend.com)"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-
-              <div>
-                <label className="font-semibold text-slate-700">
-                  Outbound From Email (e.g., onboarding@resend.dev or your verified domain)
-                </label>
-                <input
-                  value={emailFrom}
-                  onChange={(e) => setEmailFrom(e.target.value)}
-                  placeholder={secSettings?.email_from_address || "onboarding@resend.dev"}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-
-              <div>
-                <label className="font-semibold text-slate-700">Slack Incoming Webhook URL (Optional)</label>
-                <input
-                  value={slackWebhook}
-                  onChange={(e) => setSlackWebhook(e.target.value)}
-                  placeholder="https://hooks.slack.com/services/..."
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={busy === "ai"}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                {busy === "ai" ? "Saving..." : "Save AI & Security Keys"}
-              </button>
-
-              {/* Webhook Secret Box */}
-              {secSettings && (
-                <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-800">Inbound Webhook Secret</span>
-                    <button
-                      type="button"
-                      onClick={(e) => handleSaveAI(e, true)}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 hover:underline"
-                    >
-                      <RefreshCw className="h-3 w-3" /> Rotate Secret
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Include header <code>{secSettings.webhook_header_name}</code> (or <code>?secret=...</code>) when configuring Postmark/Resend webhooks so nobody can spoof inbound emails.
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <code className="flex-1 truncate rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-800">
-                      {secSettings.webhook_secret || "(disabled)"}
-                    </code>
-                    {secSettings.webhook_secret && (
-                      <button
-                        type="button"
-                        onClick={() => copyText(secSettings.webhook_secret, "whsec")}
-                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-[#141413]">
+                          {inv.email}{" "}
+                          <span className="capitalize text-[#7a7a73]">({inv.role})</span>
+                        </p>
+                        <code className="block truncate font-mono text-[10.5px] text-[#7a7a73]">
+                          {inv.invite_url}
+                        </code>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() => copyLink(inv.invite_url, inv.id)}
                       >
-                        {copiedId === "whsec" ? "Copied" : "Copy"}
-                      </button>
-                    )}
-                  </div>
+                        {copiedId === inv.id ? (
+                          <>
+                            <Check className="h-3 w-3 text-[#047857]" /> Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" /> Copy
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                  ))}
                 </div>
               )}
-            </form>
+            </Surface>
           )}
-        </section>
+        </div>
       </div>
     </div>
   );
