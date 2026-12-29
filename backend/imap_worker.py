@@ -112,7 +112,7 @@ def parse_raw_rfc822_message(raw_bytes: bytes, fallback_recipient: str) -> dict[
     in_reply_to = (msg.get("In-Reply-To") or "").strip() or None
     references = (msg.get("References") or "").strip() or None
 
-    # Collect key headers for Stage 0 pre-filter & thread matching
+    # Collect key headers for Zero-AI pre-filter & thread matching
     header_keys = [
         "Auto-Submitted",
         "X-Auto-Reply",
@@ -121,6 +121,15 @@ def parse_raw_rfc822_message(raw_bytes: bytes, fallback_recipient: str) -> dict[
         "X-Auto-Response-Suppress",
         "Precedence",
         "List-Unsubscribe",
+        "List-Id",
+        "X-Campaign",
+        "X-Campaign-Id",
+        "X-Mailchimp-Id",
+        "X-Sib-Id",
+        "X-Sendinblue-Id",
+        "X-Brevo-Id",
+        "X-Spam-Flag",
+        "X-Spam-Status",
         "Reply-To",
         "Delivered-To",
         "To",
@@ -172,9 +181,10 @@ def parse_raw_rfc822_message(raw_bytes: bytes, fallback_recipient: str) -> dict[
             else:
                 plain_parts.append(decoded)
 
+    raw_html = "\n".join(html_parts).strip() if html_parts else None
     body = "\n".join(plain_parts).strip()
-    if not body and html_parts:
-        body = _strip_html("\n".join(html_parts))
+    if not body and raw_html:
+        body = _strip_html(raw_html)
 
     return {
         "sender_name": sender_name,
@@ -182,6 +192,7 @@ def parse_raw_rfc822_message(raw_bytes: bytes, fallback_recipient: str) -> dict[
         "recipient_email": recipient_email,
         "subject": subject,
         "body": body,
+        "html_body": raw_html,
         "message_id": message_id,
         "in_reply_to": in_reply_to,
         "references": references,
@@ -377,6 +388,7 @@ class ImapInboxWorker:
                             recipient_email=parsed["recipient_email"],
                             subject=parsed["subject"],
                             body=parsed["body"],
+                            html_body=parsed.get("html_body"),
                             message_id=parsed["message_id"],
                             in_reply_to=parsed["in_reply_to"],
                             references=parsed["references"],

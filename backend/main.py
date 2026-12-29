@@ -34,6 +34,7 @@ import imap_worker
 import mailer_service
 import models
 import pipeline_engine
+from ai_gateway import ai_gateway
 from candidate_extractor import extract_candidate_details
 from config import settings
 from criteria_schemas import ScreeningCriteriaCreate, ScreeningCriteriaResponse
@@ -48,6 +49,7 @@ from schemas import (
     ApplicationDetailResponse,
     ApplicationSummaryResponse,
     ApprovalLogResponse,
+    BlockedRuleCreate,
     CreateInviteRequest,
     FounderSetupRequest,
     HumanDecisionRequest,
@@ -527,6 +529,11 @@ def get_security_settings(_admin: models.User = Depends(auth.require_admin)):
         "slack_configured": bool(settings.SLACK_WEBHOOK_URL),
         "webhook_secret": settings.WEBHOOK_SECRET,
         "webhook_header_name": "X-Webhook-Secret",
+        "ai_daily_request_limit": settings.AI_DAILY_REQUEST_LIMIT,
+        "ai_daily_token_limit": settings.AI_DAILY_TOKEN_LIMIT,
+        "ai_monthly_budget_cents": settings.AI_MONTHLY_BUDGET_CENTS,
+        "filter_reject_threshold": settings.FILTER_REJECT_THRESHOLD,
+        "filter_auto_accept_threshold": settings.FILTER_AUTO_ACCEPT_THRESHOLD,
     }
 
 
@@ -553,6 +560,16 @@ def update_ai_and_security_settings(
         updates["SLACK_WEBHOOK_URL"] = payload.slack_webhook_url.strip()
     if payload.rotate_webhook_secret:
         updates["WEBHOOK_SECRET"] = f"whsec_{secrets.token_urlsafe(24)}"
+    if payload.ai_daily_request_limit is not None:
+        updates["AI_DAILY_REQUEST_LIMIT"] = str(payload.ai_daily_request_limit)
+    if payload.ai_daily_token_limit is not None:
+        updates["AI_DAILY_TOKEN_LIMIT"] = str(payload.ai_daily_token_limit)
+    if payload.ai_monthly_budget_cents is not None:
+        updates["AI_MONTHLY_BUDGET_CENTS"] = str(payload.ai_monthly_budget_cents)
+    if payload.filter_reject_threshold is not None:
+        updates["FILTER_REJECT_THRESHOLD"] = str(payload.filter_reject_threshold)
+    if payload.filter_auto_accept_threshold is not None:
+        updates["FILTER_AUTO_ACCEPT_THRESHOLD"] = str(payload.filter_auto_accept_threshold)
 
     settings.save_env_updates(updates)
     return {
@@ -564,6 +581,11 @@ def update_ai_and_security_settings(
         "brevo_configured": bool(settings.BREVO_API_KEY),
         "resend_configured": bool(settings.RESEND_API_KEY),
         "webhook_secret": settings.WEBHOOK_SECRET,
+        "ai_daily_request_limit": settings.AI_DAILY_REQUEST_LIMIT,
+        "ai_daily_token_limit": settings.AI_DAILY_TOKEN_LIMIT,
+        "ai_monthly_budget_cents": settings.AI_MONTHLY_BUDGET_CENTS,
+        "filter_reject_threshold": settings.FILTER_REJECT_THRESHOLD,
+        "filter_auto_accept_threshold": settings.FILTER_AUTO_ACCEPT_THRESHOLD,
     }
 
 
@@ -893,6 +915,7 @@ async def inbound_postmark_webhook(request: Request, db: Session = Depends(get_d
             recipient_email=to_full.get("Email") or data.get("OriginalRecipient") or data.get("To", ""),
             subject=data.get("Subject", ""),
             body=data.get("TextBody") or data.get("StrippedTextReply") or "",
+            html_body=data.get("HtmlBody"),
             message_id=data.get("MessageID") or headers.get("Message-ID"),
             in_reply_to=headers.get("In-Reply-To"),
             references=headers.get("References"),
@@ -935,6 +958,7 @@ async def inbound_resend_webhook(request: Request, db: Session = Depends(get_db)
             recipient_email=recipient,
             subject=data.get("subject", ""),
             body=data.get("text") or data.get("body") or "",
+            html_body=data.get("html"),
             message_id=data.get("message_id") or headers.get("Message-ID"),
             in_reply_to=headers.get("In-Reply-To"),
             references=headers.get("References"),
@@ -1328,6 +1352,142 @@ def list_audit_logs(
     return [ApprovalLogResponse.model_validate(l) for l in logs]
 
 
+def _compute_filter_metrics(db: Session) -> dict[str, Any]:
+    """
+    Rule 7: Computes all pre-filtering, spam detection, and AI budget protection
+    metrics strictly from stored PostgreSQL rows (zero fabricated values).
+    """
+    events = db.query(models.EmailFilterEvent).all()
+    total_received = len(events)
+
+    rejected_before_ai = sum(
+        1 for e in events if e.decision in {"rejected_prefilter", "rate_limited"}
+    )
+    duplicates_ignored = sum(1 for e in events if e.decision == "duplicate_ignored")
+    rate_limited = sum(1 for e in events if e.decision == "rate_limited")
+    accepted_without_ai = sum(1 for e in events if e.decision == "accepted_no_ai")
+    sent_for_ai = sum(1 for e in events if e.decision == "sent_to_ai")
+    cache_hits = sum(1 for e in events if e.cache_hit)
+    ai_requests_avoided = sum(1 for e in events if e.ai_avoided)
+
+    budget = ai_gateway.get_budget_status(db)
+    all_ledgers = db.query(models.AIUsageLedger).all()
+    ai_requests_used_total = sum(int(r.requests_used or 0) for r in all_ledgers)
+
+    emails_waiting_for_ai = (
+        db.query(models.Application)
+        .filter(models.Application.current_state == ApplicationState.WAITING_FOR_AI_BUDGET)
+        .count()
+    )
+
+    spam_or_dup_rejected = rejected_before_ai + duplicates_ignored
+    spam_detection_rate = (
+        round((spam_or_dup_rejected / total_received) * 100.0, 1)
+        if total_received > 0
+        else 0.0
+    )
+
+    return {
+        "total_emails_received": total_received,
+        "rejected_before_ai": rejected_before_ai,
+        "duplicates_ignored": duplicates_ignored,
+        "rate_limited": rate_limited,
+        "accepted_without_ai": accepted_without_ai,
+        "sent_for_ai_classification": sent_for_ai,
+        "cache_hits": cache_hits,
+        "ai_requests_avoided": ai_requests_avoided,
+        "ai_requests_used": budget["requests_used_today"],
+        "ai_requests_used_total": ai_requests_used_total,
+        "remaining_daily_ai_budget": budget["remaining_daily_requests"],
+        "daily_ai_request_limit": budget["daily_request_limit"],
+        "tokens_used_today": budget["tokens_used_today"],
+        "daily_token_limit": budget["daily_token_limit"],
+        "monthly_cost_cents": budget["monthly_cost_cents"],
+        "monthly_budget_cents": budget["monthly_budget_cents"],
+        "requests_blocked_budget": budget["requests_blocked_budget"],
+        "emails_waiting_for_ai": emails_waiting_for_ai,
+        "spam_detection_rate": spam_detection_rate,
+        "circuit_open": budget["circuit_open"],
+        "provider": budget["provider"],
+    }
+
+
+@app.get("/analytics/filter-metrics")
+def get_filter_metrics(
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    return _compute_filter_metrics(db)
+
+
+@app.post("/ai-budget/process-pending")
+def process_pending_budget_queue(
+    limit: int = Query(default=25, ge=1, le=200),
+    _user: models.User = Depends(auth.require_auth),
+    db: Session = Depends(get_db),
+):
+    return pipeline_engine.process_pending_budget_applications(db, limit=limit)
+
+
+@app.get("/filter/blocked-rules")
+def list_blocked_rules(
+    _admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    rows = db.query(models.BlockedRule).order_by(models.BlockedRule.created_at.desc()).all()
+    return [
+        {
+            "id": r.id,
+            "rule_type": r.rule_type,
+            "pattern": r.pattern,
+            "reason": r.reason,
+            "created_at": r.created_at,
+        }
+        for r in rows
+    ]
+
+
+@app.post("/filter/blocked-rules")
+def create_blocked_rule(
+    payload: BlockedRuleCreate,
+    _admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    pattern = payload.pattern.strip().lower()
+    existing = db.query(models.BlockedRule).filter(models.BlockedRule.pattern == pattern).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="This sender/domain block rule already exists.")
+    rule = models.BlockedRule(
+        rule_type=payload.rule_type,
+        pattern=pattern,
+        reason=(payload.reason or f"Manually blocked {payload.rule_type}").strip(),
+    )
+    db.add(rule)
+    db.commit()
+    db.refresh(rule)
+    return {
+        "id": rule.id,
+        "rule_type": rule.rule_type,
+        "pattern": rule.pattern,
+        "reason": rule.reason,
+        "created_at": rule.created_at,
+    }
+
+
+@app.delete("/filter/blocked-rules/{rule_id}")
+def delete_blocked_rule(
+    rule_id: int,
+    _admin: models.User = Depends(auth.require_admin),
+    db: Session = Depends(get_db),
+):
+    rule = db.query(models.BlockedRule).filter(models.BlockedRule.id == rule_id).first()
+    if not rule:
+        raise HTTPException(status_code=404, detail="Blocked rule not found")
+    db.delete(rule)
+    db.commit()
+    return {"message": "Blocked rule removed", "id": rule_id}
+
+
 @app.get("/analytics/summary")
 def get_analytics_summary(
     _user: models.User = Depends(auth.require_auth),
@@ -1350,6 +1510,7 @@ def get_analytics_summary(
 
     scores = [a.overall_score for a in apps if a.overall_score is not None]
     avg_score = round(sum(scores) / len(scores), 1) if scores else 0
+    filter_metrics = _compute_filter_metrics(db)
 
     return {
         "total_applications": total,
@@ -1366,6 +1527,7 @@ def get_analytics_summary(
         "shadow_mode_drafts": shadow_messages,
         "live_emails_sent": outbound_messages,
         "time_saved_hours": round(total * 0.25, 1),
+        "filter_metrics": filter_metrics,
     }
 
 

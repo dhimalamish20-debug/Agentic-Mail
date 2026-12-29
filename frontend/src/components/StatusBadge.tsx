@@ -23,6 +23,11 @@ const STATE_CONFIG: Record<string, { label: string; dot: string; badge: string }
     dot: "bg-[#ea580c]",
     badge: "bg-[#fff7ed] text-[#9a3412] border-[#fed7aa]",
   },
+  WAITING_FOR_AI_BUDGET: {
+    label: "Waiting for AI Budget",
+    dot: "bg-[#d97706]",
+    badge: "bg-[#fffbeb] text-[#92400e] border-[#fde68a]",
+  },
   BLOCK2_BORDERLINE: {
     label: "Borderline",
     dot: "bg-[#7c3aed]",

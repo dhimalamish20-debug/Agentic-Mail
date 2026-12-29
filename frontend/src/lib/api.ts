@@ -72,6 +72,43 @@ export interface SecuritySettings {
   slack_configured: boolean;
   webhook_secret: string;
   webhook_header_name: string;
+  ai_daily_request_limit?: number;
+  ai_daily_token_limit?: number;
+  ai_monthly_budget_cents?: number;
+  filter_reject_threshold?: number;
+  filter_auto_accept_threshold?: number;
+}
+
+export interface BlockedRule {
+  id: number;
+  rule_type: "sender" | "domain";
+  pattern: string;
+  reason?: string | null;
+  created_at: string;
+}
+
+export interface FilterMetrics {
+  total_emails_received: number;
+  rejected_before_ai: number;
+  duplicates_ignored: number;
+  rate_limited: number;
+  accepted_without_ai: number;
+  sent_for_ai_classification: number;
+  cache_hits: number;
+  ai_requests_avoided: number;
+  ai_requests_used: number;
+  ai_requests_used_total: number;
+  remaining_daily_ai_budget: number;
+  daily_ai_request_limit: number;
+  tokens_used_today: number;
+  daily_token_limit: number;
+  monthly_cost_cents: number;
+  monthly_budget_cents: number;
+  requests_blocked_budget: number;
+  emails_waiting_for_ai: number;
+  spam_detection_rate: number;
+  circuit_open: boolean;
+  provider: string;
 }
 
 export interface Block2Criteria {
@@ -263,6 +300,7 @@ export interface AnalyticsSummary {
   shadow_mode_drafts: number;
   live_emails_sent: number;
   time_saved_hours: number;
+  filter_metrics?: FilterMetrics;
 }
 
 export interface MailboxEvent {
@@ -392,6 +430,11 @@ export const api = {
     email_from_address?: string;
     slack_webhook_url?: string;
     rotate_webhook_secret?: boolean;
+    ai_daily_request_limit?: number;
+    ai_daily_token_limit?: number;
+    ai_monthly_budget_cents?: number;
+    filter_reject_threshold?: number;
+    filter_auto_accept_threshold?: number;
   }) =>
     request<{
       message: string;
@@ -400,6 +443,20 @@ export const api = {
       openai_configured: boolean;
       webhook_secret: string;
     }>("/settings/ai", { method: "POST", body: JSON.stringify(payload) }),
+  getFilterMetrics: () => request<FilterMetrics>("/analytics/filter-metrics"),
+  processPendingBudgetEmails: (limit = 25) =>
+    request<{ processed: number; rejected_by_ai: number; still_waiting_for_ai: number }>(
+      `/ai-budget/process-pending?limit=${limit}`,
+      { method: "POST" }
+    ),
+  listBlockedRules: () => request<BlockedRule[]>("/filter/blocked-rules"),
+  createBlockedRule: (payload: { rule_type: "sender" | "domain"; pattern: string; reason?: string }) =>
+    request<BlockedRule>("/filter/blocked-rules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteBlockedRule: (id: number) =>
+    request<{ message: string; id: number }>(`/filter/blocked-rules/${id}`, { method: "DELETE" }),
   getSystemStatus: () => request<SystemStatus>("/system/status"),
   getAnalytics: () => request<AnalyticsSummary>("/analytics/summary"),
   getTemplates: () => request<GateTemplate[]>("/templates"),

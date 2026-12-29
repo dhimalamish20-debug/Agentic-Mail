@@ -343,3 +343,14 @@ class AISettingsUpdateRequest(BaseModel):
     email_from_address: str | None = None
     slack_webhook_url: str | None = None
     rotate_webhook_secret: bool = False
+    ai_daily_request_limit: int | None = Field(default=None, ge=0, le=100000)
+    ai_daily_token_limit: int | None = Field(default=None, ge=0, le=50000000)
+    ai_monthly_budget_cents: int | None = Field(default=None, ge=0, le=10000000)
+    filter_reject_threshold: int | None = Field(default=None, ge=-100, le=0)
+    filter_auto_accept_threshold: int | None = Field(default=None, ge=10, le=100)
+
+
+class BlockedRuleCreate(BaseModel):
+    rule_type: Literal["sender", "domain"]
+    pattern: str = Field(min_length=3, max_length=255)
+    reason: str | None = Field(default=None, max_length=300)

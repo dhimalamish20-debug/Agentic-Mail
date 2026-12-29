@@ -32,10 +32,12 @@ class ApplicationState:
     APPROVED_AND_SENT = "APPROVED_AND_SENT"
     HUMAN_REJECTED = "HUMAN_REJECTED"
     IGNORED_SPAM = "IGNORED_SPAM"
+    WAITING_FOR_AI_BUDGET = "WAITING_FOR_AI_BUDGET"
 
     IN_PROGRESS_STATES = {
         RECEIVED,
         WAITING_FOR_CV,
+        WAITING_FOR_AI_BUDGET,
         BLOCK1_PARSED,
         BLOCK2_PASSED,
         BLOCK3_QA_SENT,
@@ -354,3 +356,67 @@ class SystemSetting(Base):
     key = Column(String(120), primary_key=True)
     value_encrypted = Column(Text, nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+# ==========================================
+# ZERO-AI PRE-FILTERING, CACHE & BUDGET TABLES
+# ==========================================
+
+class EmailFilterEvent(Base):
+    __tablename__ = "email_filter_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    pipeline_id = Column(Integer, ForeignKey("pipelines.id"), nullable=True, index=True)
+    application_id = Column(Integer, ForeignKey("applications.id"), nullable=True, index=True)
+    rfc_message_id = Column(String(255), nullable=True, index=True)
+    fingerprint = Column(String(64), nullable=False, index=True)
+    sender_email = Column(String(255), nullable=False)
+    sender_domain = Column(String(255), nullable=False)
+    recipient_email = Column(String(255), nullable=False)
+    subject = Column(String(500), nullable=True)
+
+    # rejected_prefilter | duplicate_ignored | rate_limited | accepted_no_ai | sent_to_ai | cached_hit | deferred_budget
+    decision = Column(String(64), nullable=False, index=True)
+    local_score = Column(Integer, nullable=False, default=0)
+    ai_called = Column(Boolean, nullable=False, default=False)
+    ai_avoided = Column(Boolean, nullable=False, default=True)
+    cache_hit = Column(Boolean, nullable=False, default=False)
+    reason = Column(Text, nullable=True)
+    signals_json = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class ClassificationCache(Base):
+    __tablename__ = "classification_cache"
+
+    fingerprint = Column(String(64), primary_key=True)
+    pipeline_id = Column(Integer, ForeignKey("pipelines.id"), nullable=True, index=True)
+    pipeline_version_hash = Column(String(64), nullable=False)
+    decision = Column(String(64), nullable=False)
+    local_score = Column(Integer, nullable=False, default=0)
+    result_json = Column(JSON, nullable=False, default=dict)
+    hit_count = Column(Integer, nullable=False, default=0)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class AIUsageLedger(Base):
+    __tablename__ = "ai_usage_ledger"
+
+    usage_date = Column(String(10), primary_key=True)  # YYYY-MM-DD (UTC)
+    requests_used = Column(Integer, nullable=False, default=0)
+    requests_blocked_budget = Column(Integer, nullable=False, default=0)
+    tokens_estimated = Column(Integer, nullable=False, default=0)
+    estimated_cost_usd_cents = Column(Integer, nullable=False, default=0)
+    provider_errors = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class BlockedRule(Base):
+    __tablename__ = "blocked_rules"
+
+    id = Column(Integer, primary_key=True, index=True)
+    rule_type = Column(String(32), nullable=False)  # sender | domain
+    pattern = Column(String(255), unique=True, nullable=False)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())

@@ -212,6 +212,8 @@ export default function DashboardPage() {
             onNavigate={setSection}
             onSelectApplication={openApplicationInQueue}
             onSeedDemo={handleSeedDemo}
+            onRefresh={loadAll}
+            onToast={addToast}
             seeding={seeding}
           />
         )}

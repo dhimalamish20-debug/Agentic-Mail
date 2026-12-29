@@ -25,6 +25,7 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 
 import ai_service
+import email_filter
 import mailer_service
 import models
 from config import settings
@@ -189,9 +190,30 @@ def find_existing_application(
             return db.query(models.Application).filter(models.Application.id == msg.application_id).first()
 
     # 3. Sender email + pipeline_id for active/open threads
+    # Resolve target pipeline by recipient_email when pipeline_id is not explicitly provided
+    # so an email to sales@company.com NEVER collides with an open thread on careers@company.com!
+    resolved_pid = pipeline_id
+    if not resolved_pid and recipient_email:
+        rec_clean = recipient_email.strip().lower()
+        rec_local, _, rec_domain = rec_clean.partition("@")
+        rec_base = f"{rec_local.split('+')[0]}@{rec_domain}" if rec_domain else rec_clean
+        matched_pipe = (
+            db.query(models.Pipeline)
+            .filter(models.Pipeline.is_active == True)  # noqa: E712
+            .all()
+        )
+        for p in matched_pipe:
+            if (p.intake_email or "").strip().lower() == rec_base:
+                resolved_pid = p.id
+                break
+
+    if not resolved_pid:
+        return None
+
     open_states = {
         ApplicationState.RECEIVED,
         ApplicationState.WAITING_FOR_CV,
+        ApplicationState.WAITING_FOR_AI_BUDGET,
         ApplicationState.BLOCK1_PARSED,
         ApplicationState.BLOCK2_PASSED,
         ApplicationState.BLOCK3_QA_SENT,
@@ -199,7 +221,7 @@ def find_existing_application(
     return (
         db.query(models.Application)
         .filter(
-            models.Application.pipeline_id == pipeline_id,
+            models.Application.pipeline_id == resolved_pid,
             models.Application.sender_email == sender_email.strip().lower(),
             models.Application.current_state.in_(open_states),
         )
@@ -340,6 +362,7 @@ def _run_blocks_1_and_2(
     pipeline: models.Pipeline,
     application: models.Application,
     email_body: str,
+    allow_ai: bool = True,
 ) -> dict[str, Any]:
     screening = (
         db.query(models.Screening)
@@ -362,7 +385,12 @@ def _run_blocks_1_and_2(
     )
 
     if application.document_id and application.document:
-        doc_res = extract_document_bytes(application.document.data, application.document.filename)
+        doc_res = extract_document_bytes(
+            application.document.data,
+            application.document.filename,
+            db=db,
+            allow_ocr=allow_ai,
+        )
     elif application.resume_path and Path(application.resume_path).exists():
         doc_res = extract_document(application.resume_path)
     else:
@@ -428,12 +456,14 @@ def _run_blocks_1_and_2(
         application.prompt_injection_flagged = True
         application.prompt_injection_notes = f"Suspicious instruction-like text detected: {', '.join(inj_hits[:3])}"
 
-    # Block 1 Structured Profile Extraction (Tier 1 fast model)
+    # Block 1 Structured Profile Extraction (Tier 1 fast model or deterministic when allow_ai=False)
     profile, tier1_model = ai_service.extract_structured_profile(
         document_text=extracted_text,
         email_body=email_body,
         sender_name=application.sender_name,
         sender_email=application.sender_email,
+        db=db,
+        allow_ai=allow_ai,
     )
     if profile.get("full_name") and not application.sender_name:
         application.sender_name = profile["full_name"]
@@ -445,12 +475,14 @@ def _run_blocks_1_and_2(
     screening.block1_raw_text = extracted_text[:30000]
     screening.block1_profile = profile
 
-    # Block 2 Criteria Scoring (Tier 1 fast model)
+    # Block 2 Criteria Scoring (Tier 1 fast model or deterministic when allow_ai=False)
     block2_res, tier2_b2_model = ai_service.score_block2_criteria(
         profile=profile,
         document_text=extracted_text,
         email_body=email_body,
         criteria=pipeline.block2_criteria or {},
+        db=db,
+        allow_ai=allow_ai,
     )
     screening.block2_score = block2_res["score"]
     screening.block2_status = block2_res["status"]
@@ -550,113 +582,486 @@ def process_inbound_email(
     headers: dict[str, Any] | None = None,
     attachments: list[dict[str, Any]] | None = None,
     explicit_pipeline_id: int | None = None,
+    html_body: str | None = None,
+    enforce_rate_limits: bool = True,
 ) -> dict[str, Any]:
-    # 1. Deduplicate by RFC Message-ID
-    if message_id:
-        existing_msg = (
-            db.query(models.Message)
-            .filter(models.Message.rfc_message_id == message_id)
-            .first()
+    # Rule 6: Bounded worker concurrency / backpressure guard
+    acquired = email_filter.flood_guard.acquire_worker_slot(timeout_seconds=0.5)
+    if not acquired:
+        sender_domain = email_filter.extract_domain(sender_email)
+        fp = email_filter.compute_email_fingerprint(
+            explicit_pipeline_id, "backpressure", sender_email, sender_domain, subject or "", body or "", []
         )
-        if existing_msg:
+        email_filter.record_filter_event(
+            db,
+            pipeline_id=explicit_pipeline_id,
+            application_id=None,
+            rfc_message_id=message_id,
+            fingerprint=fp,
+            sender_email=sender_email,
+            sender_domain=sender_domain,
+            recipient_email=recipient_email,
+            subject=subject or "",
+            decision="rate_limited",
+            local_score=-100,
+            ai_called=False,
+            ai_avoided=True,
+            cache_hit=False,
+            reason="Ingest worker concurrency limit reached (backpressure).",
+            signals=[{"signal": "worker_backpressure", "weight": -100}],
+        )
+        db.commit()
+        return {
+            "status": "rate_limited",
+            "application_id": None,
+            "reason": "Ingest worker concurrency limit reached (backpressure).",
+            "filter_decision": "rate_limited",
+        }
+
+    try:
+        # Check if this is a reply to an existing open thread before local scoring
+        existing_app = find_existing_application(
+            db=db,
+            pipeline_id=explicit_pipeline_id or 0,
+            sender_email=sender_email,
+            recipient_email=recipient_email,
+            in_reply_to=in_reply_to,
+            references=references,
+        )
+
+        # Rules 1, 2, 3, 5, 6: Zero-AI deterministic pre-filtering, dedup, cache & local scoring
+        pf = email_filter.evaluate_inbound_email(
+            db=db,
+            sender_email=sender_email,
+            recipient_email=recipient_email,
+            subject=subject or "",
+            body=body or "",
+            html_body=html_body,
+            message_id=message_id,
+            in_reply_to=in_reply_to,
+            references=references,
+            headers=headers,
+            attachments=attachments,
+            explicit_pipeline_id=explicit_pipeline_id,
+            existing_application=existing_app,
+            enforce_rate_limits=enforce_rate_limits,
+        )
+
+        # Immediate zero-AI exits: rate limited, duplicate, or deterministically rejected
+        if pf.decision in {"rate_limited", "duplicate_ignored", "rejected_prefilter"}:
+            email_filter.record_filter_event(
+                db,
+                pipeline_id=pf.pipeline.id if pf.pipeline else explicit_pipeline_id,
+                application_id=pf.existing_application_id,
+                rfc_message_id=message_id,
+                fingerprint=pf.fingerprint,
+                sender_email=sender_email,
+                sender_domain=pf.sender_domain,
+                recipient_email=recipient_email,
+                subject=subject or "",
+                decision=pf.decision,
+                local_score=pf.local_score,
+                ai_called=False,
+                ai_avoided=True,
+                cache_hit=False,
+                reason=pf.reason,
+                signals=pf.signals,
+            )
+            db.commit()
+            status_map = {
+                "rate_limited": "rate_limited",
+                "duplicate_ignored": "duplicate_ignored",
+                "rejected_prefilter": "ignored_prefilter",
+            }
             return {
-                "status": "duplicate_ignored",
-                "application_id": existing_msg.application_id,
-                "reason": "Duplicate Message-ID already processed",
+                "status": status_map[pf.decision],
+                "application_id": pf.existing_application_id,
+                "pipeline_id": pf.pipeline.id if pf.pipeline else None,
+                "reason": pf.reason,
+                "filter_decision": pf.decision,
+                "local_score": pf.local_score,
+                "ai_called": False,
             }
 
-    # 2. Stage 0 Free Rule Pre-Filter (Spam / OOO / Auto-Responder)
-    should_ignore, ignore_reason = check_stage0_prefilter(sender_email, subject, headers)
-    if should_ignore:
-        return {
-            "status": "ignored_prefilter",
-            "application_id": None,
-            "reason": ignore_reason,
-        }
+        pipeline = pf.pipeline
+        if not pipeline:
+            raise ValueError("No active pipeline exists to route this email. Create a pipeline first.")
 
-    # 3. Route to Pipeline
-    pipeline = route_to_pipeline(db, recipient_email, subject, body, explicit_pipeline_id)
-    if not pipeline:
-        raise ValueError("No active pipeline exists to route this email. Create a pipeline first.")
+        sanitized_body = pf.sanitized_body or body or ""
+        filter_event_decision = pf.decision
+        filter_ai_called = False
+        filter_ai_avoided = True
+        filter_cache_hit = False
+        filter_reason = pf.reason
+        allow_ai_blocks = False
 
-    # 4. Save valid attachments (persisted in PostgreSQL StoredDocument + local cache)
-    saved_attachments, primary_doc_path, primary_doc_name, primary_doc_id = _save_attachments(db, attachments or [])
+        # Rule 5: Cached decision handling
+        if pf.decision == "cached_hit":
+            filter_cache_hit = True
+            cached_relevant = bool((pf.cached_result or {}).get("relevant", True))
+            if not cached_relevant:
+                email_filter.record_filter_event(
+                    db,
+                    pipeline_id=pipeline.id,
+                    application_id=None,
+                    rfc_message_id=message_id,
+                    fingerprint=pf.fingerprint,
+                    sender_email=sender_email,
+                    sender_domain=pf.sender_domain,
+                    recipient_email=recipient_email,
+                    subject=subject or "",
+                    decision="cached_hit",
+                    local_score=pf.local_score,
+                    ai_called=False,
+                    ai_avoided=True,
+                    cache_hit=True,
+                    reason=pf.reason,
+                    signals=pf.signals,
+                )
+                db.commit()
+                return {
+                    "status": "ignored_prefilter",
+                    "application_id": None,
+                    "pipeline_id": pipeline.id,
+                    "reason": pf.reason,
+                    "filter_decision": "cached_hit",
+                    "local_score": pf.local_score,
+                    "cache_hit": True,
+                    "ai_called": False,
+                }
+            # Relevant cache hit -> proceed with deterministic validation (0 extra AI calls)
+            allow_ai_blocks = False
 
-    # 5. Thread Matching — Existing Application vs New Applicant
-    application = find_existing_application(
-        db=db,
-        pipeline_id=pipeline.id,
-        sender_email=sender_email,
-        recipient_email=recipient_email,
-        in_reply_to=in_reply_to,
-        references=references,
-    )
+        # Rule 3 & Rule 4: Only UNCERTAIN emails invoke the centralized AI Gateway
+        elif pf.decision == "uncertain":
+            cls_res, cls_model, budget_exhausted = ai_service.classify_uncertain_email(
+                db=db,
+                pipeline_name=pipeline.name,
+                pipeline_category=pipeline.category,
+                trigger_keywords=list(pipeline.trigger_keywords or []),
+                sender_email=sender_email,
+                subject=subject or "",
+                body=sanitized_body,
+                attachment_names=pf.attachment_names,
+            )
 
-    rfc_id = message_id or mailer_service.generate_rfc_message_id()
+            # Rule 4: If AI budget is exhausted, NEVER lose the email — persist as WAITING_FOR_AI_BUDGET
+            if budget_exhausted:
+                saved_attachments, primary_doc_path, primary_doc_name, primary_doc_id = _save_attachments(db, attachments or [])
+                rfc_id = message_id or mailer_service.generate_rfc_message_id()
+                short_id = uuid4().hex[:10]
+                application = existing_app or models.Application(
+                    pipeline_id=pipeline.id,
+                    sender_name=sender_name,
+                    sender_email=sender_email.strip().lower(),
+                    subject=subject or f"Inquiry for {pipeline.name}",
+                    current_state=ApplicationState.WAITING_FOR_AI_BUDGET,
+                    thread_id=f"thr_{short_id}",
+                    reply_to_token=f"app_{short_id}",
+                    qa_form_token=uuid4().hex[:16],
+                    resume_path=primary_doc_path,
+                    resume_filename=primary_doc_name,
+                    document_id=primary_doc_id,
+                )
+                if not existing_app:
+                    db.add(application)
+                    db.flush()
+                else:
+                    application.current_state = ApplicationState.WAITING_FOR_AI_BUDGET
+                    if primary_doc_id is not None or primary_doc_path:
+                        application.resume_path = primary_doc_path
+                        application.resume_filename = primary_doc_name
+                        application.document_id = primary_doc_id
 
-    if not application:
-        short_id = uuid4().hex[:10]
-        application = models.Application(
+                inbound_msg = models.Message(
+                    application_id=application.id,
+                    direction="inbound",
+                    message_type="initial",
+                    sender=sender_email.strip().lower(),
+                    recipient=recipient_email.strip().lower(),
+                    subject=subject,
+                    raw_body=sanitized_body,
+                    rfc_message_id=rfc_id,
+                    in_reply_to=in_reply_to,
+                    headers_json=headers or {},
+                    attachments_json=saved_attachments,
+                    delivery_status="received",
+                )
+                db.add(inbound_msg)
+                db.flush()
+
+                email_filter.record_filter_event(
+                    db,
+                    pipeline_id=pipeline.id,
+                    application_id=application.id,
+                    rfc_message_id=rfc_id,
+                    fingerprint=pf.fingerprint,
+                    sender_email=sender_email,
+                    sender_domain=pf.sender_domain,
+                    recipient_email=recipient_email,
+                    subject=subject or "",
+                    decision="deferred_budget",
+                    local_score=pf.local_score,
+                    ai_called=False,
+                    ai_avoided=True,
+                    cache_hit=False,
+                    reason=cls_res.get("reason") or "AI budget exhausted; stored pending for later processing.",
+                    signals=pf.signals + [{"signal": "ai_budget_exhausted_deferred", "weight": 0}],
+                )
+                db.commit()
+                db.refresh(application)
+                return {
+                    "status": "deferred_for_ai_budget",
+                    "application_id": application.id,
+                    "pipeline_id": pipeline.id,
+                    "current_state": ApplicationState.WAITING_FOR_AI_BUDGET,
+                    "reason": cls_res.get("reason"),
+                    "filter_decision": "deferred_budget",
+                    "local_score": pf.local_score,
+                    "ai_called": False,
+                }
+
+            used_external_ai = not cls_model.startswith("local-")
+            filter_event_decision = "sent_to_ai"
+            filter_ai_called = used_external_ai
+            filter_ai_avoided = not used_external_ai
+            filter_reason = f"AI classification ({cls_model}): {cls_res.get('reason', '')}"
+
+            # Cache the classification result scoped to pipeline + version + content fingerprint
+            email_filter.store_classification_cache(
+                db=db,
+                fingerprint=pf.fingerprint,
+                pipeline_id=pipeline.id,
+                pipeline_version_hash=pf.pipeline_version_hash,
+                decision="accepted_ai" if cls_res.get("relevant") else "rejected_ai",
+                local_score=pf.local_score,
+                result_json={
+                    "relevant": bool(cls_res.get("relevant")),
+                    "category": cls_res.get("category"),
+                    "confidence": cls_res.get("confidence"),
+                    "reason": cls_res.get("reason"),
+                    "model": cls_model,
+                },
+            )
+
+            if not cls_res.get("relevant"):
+                email_filter.record_filter_event(
+                    db,
+                    pipeline_id=pipeline.id,
+                    application_id=None,
+                    rfc_message_id=message_id,
+                    fingerprint=pf.fingerprint,
+                    sender_email=sender_email,
+                    sender_domain=pf.sender_domain,
+                    recipient_email=recipient_email,
+                    subject=subject or "",
+                    decision="sent_to_ai",
+                    local_score=pf.local_score,
+                    ai_called=filter_ai_called,
+                    ai_avoided=filter_ai_avoided,
+                    cache_hit=False,
+                    reason=filter_reason,
+                    signals=pf.signals + [{"signal": "ai_classified_irrelevant", "weight": -50}],
+                )
+                db.commit()
+                return {
+                    "status": "ignored_ai_irrelevant",
+                    "application_id": None,
+                    "pipeline_id": pipeline.id,
+                    "reason": filter_reason,
+                    "filter_decision": "sent_to_ai",
+                    "local_score": pf.local_score,
+                    "ai_called": filter_ai_called,
+                }
+            # Already classified by AI gateway; use deterministic Block 1/2 to prevent redundant LLM burn
+            allow_ai_blocks = False
+
+        elif pf.decision == "accepted_no_ai":
+            # Rule 3 & 8: High-confidence relevant email proceeds with deterministic validation (0 AI calls)
+            allow_ai_blocks = False
+            if not pf.is_existing_thread:
+                email_filter.store_classification_cache(
+                    db=db,
+                    fingerprint=pf.fingerprint,
+                    pipeline_id=pipeline.id,
+                    pipeline_version_hash=pf.pipeline_version_hash,
+                    decision="accepted_no_ai",
+                    local_score=pf.local_score,
+                    result_json={"relevant": True, "reason": pf.reason},
+                )
+
+        # Save valid attachments (persisted in PostgreSQL StoredDocument + local cache)
+        saved_attachments, primary_doc_path, primary_doc_name, primary_doc_id = _save_attachments(db, attachments or [])
+
+        # Thread Matching — Existing Application vs New Applicant
+        application = existing_app or find_existing_application(
+            db=db,
             pipeline_id=pipeline.id,
-            sender_name=sender_name,
-            sender_email=sender_email.strip().lower(),
-            subject=subject or f"Inquiry for {pipeline.name}",
-            current_state=ApplicationState.RECEIVED,
-            thread_id=f"thr_{short_id}",
-            reply_to_token=f"app_{short_id}",
-            qa_form_token=uuid4().hex[:16],
-            resume_path=primary_doc_path,
-            resume_filename=primary_doc_name,
-            document_id=primary_doc_id,
+            sender_email=sender_email,
+            recipient_email=recipient_email,
+            in_reply_to=in_reply_to,
+            references=references,
         )
-        db.add(application)
+
+        rfc_id = message_id or mailer_service.generate_rfc_message_id()
+
+        if not application:
+            short_id = uuid4().hex[:10]
+            application = models.Application(
+                pipeline_id=pipeline.id,
+                sender_name=sender_name,
+                sender_email=sender_email.strip().lower(),
+                subject=subject or f"Inquiry for {pipeline.name}",
+                current_state=ApplicationState.RECEIVED,
+                thread_id=f"thr_{short_id}",
+                reply_to_token=f"app_{short_id}",
+                qa_form_token=uuid4().hex[:16],
+                resume_path=primary_doc_path,
+                resume_filename=primary_doc_name,
+                document_id=primary_doc_id,
+            )
+            db.add(application)
+            db.flush()
+            msg_type = "initial"
+        else:
+            if primary_doc_id is not None or primary_doc_path:
+                application.resume_path = primary_doc_path
+                application.resume_filename = primary_doc_name
+                application.document_id = primary_doc_id
+            msg_type = "qa_reply" if application.current_state == ApplicationState.BLOCK3_QA_SENT else "initial"
+
+        inbound_msg = models.Message(
+            application_id=application.id,
+            direction="inbound",
+            message_type=msg_type,
+            sender=sender_email.strip().lower(),
+            recipient=recipient_email.strip().lower(),
+            subject=subject,
+            raw_body=sanitized_body,
+            rfc_message_id=rfc_id,
+            in_reply_to=in_reply_to,
+            headers_json=headers or {},
+            attachments_json=saved_attachments,
+            delivery_status="received",
+        )
+        db.add(inbound_msg)
         db.flush()
-        msg_type = "initial"
-    else:
-        if primary_doc_id is not None or primary_doc_path:
-            application.resume_path = primary_doc_path
-            application.resume_filename = primary_doc_name
-            application.document_id = primary_doc_id
-        msg_type = "qa_reply" if application.current_state == ApplicationState.BLOCK3_QA_SENT else "initial"
 
-    inbound_msg = models.Message(
-        application_id=application.id,
-        direction="inbound",
-        message_type=msg_type,
-        sender=sender_email.strip().lower(),
-        recipient=recipient_email.strip().lower(),
-        subject=subject,
-        raw_body=body,
-        rfc_message_id=rfc_id,
-        in_reply_to=in_reply_to,
-        headers_json=headers or {},
-        attachments_json=saved_attachments,
-        delivery_status="received",
-    )
-    db.add(inbound_msg)
-    db.flush()
+        # Record real monitoring event in PostgreSQL (Rule 7)
+        email_filter.record_filter_event(
+            db,
+            pipeline_id=pipeline.id,
+            application_id=application.id,
+            rfc_message_id=rfc_id,
+            fingerprint=pf.fingerprint,
+            sender_email=sender_email,
+            sender_domain=pf.sender_domain,
+            recipient_email=recipient_email,
+            subject=subject or "",
+            decision=filter_event_decision,
+            local_score=pf.local_score,
+            ai_called=filter_ai_called,
+            ai_avoided=filter_ai_avoided,
+            cache_hit=filter_cache_hit,
+            reason=filter_reason,
+            signals=pf.signals,
+        )
 
-    # 6. Branch based on current state machine position
-    if application.current_state in {ApplicationState.RECEIVED, ApplicationState.WAITING_FOR_CV}:
-        result = _run_blocks_1_and_2(db, pipeline, application, body)
-    elif application.current_state == ApplicationState.BLOCK3_QA_SENT:
-        result = evaluate_and_advance_qa(db, pipeline, application, answers={}, raw_reply_text=body)
-    else:
-        result = {
-            "stage": "THREAD_LOGGED",
-            "outcome": application.current_state,
-            "reason": "Reply attached to existing thread.",
+        # Branch based on current state machine position
+        if application.current_state in {ApplicationState.RECEIVED, ApplicationState.WAITING_FOR_CV}:
+            result = _run_blocks_1_and_2(db, pipeline, application, sanitized_body, allow_ai=allow_ai_blocks)
+        elif application.current_state == ApplicationState.BLOCK3_QA_SENT:
+            result = evaluate_and_advance_qa(db, pipeline, application, answers={}, raw_reply_text=sanitized_body)
+        else:
+            result = {
+                "stage": "THREAD_LOGGED",
+                "outcome": application.current_state,
+                "reason": "Reply attached to existing thread.",
+            }
+
+        db.commit()
+        db.refresh(application)
+        return {
+            "status": "processed",
+            "application_id": application.id,
+            "pipeline_id": pipeline.id,
+            "current_state": application.current_state,
+            "overall_score": application.overall_score,
+            "filter_decision": filter_event_decision,
+            "local_score": pf.local_score,
+            "ai_called": filter_ai_called,
+            "cache_hit": filter_cache_hit,
+            "details": result,
         }
+    finally:
+        email_filter.flood_guard.release_worker_slot()
+
+
+def process_pending_budget_applications(db: Session, limit: int = 25) -> dict[str, Any]:
+    """
+    Rule 4: Replays eligible emails that were preserved in `WAITING_FOR_AI_BUDGET`
+    once AI budget resets or is increased. Never drops remaining emails if budget exhausts mid-batch.
+    """
+    pending_apps = (
+        db.query(models.Application)
+        .filter(models.Application.current_state == ApplicationState.WAITING_FOR_AI_BUDGET)
+        .order_by(models.Application.created_at.asc())
+        .limit(limit)
+        .all()
+    )
+
+    processed = 0
+    rejected_by_ai = 0
+    still_waiting = 0
+
+    for app in pending_apps:
+        pipeline = app.pipeline
+        if not pipeline:
+            still_waiting += 1
+            continue
+
+        latest_msg = (
+            db.query(models.Message)
+            .filter(models.Message.application_id == app.id, models.Message.direction == "inbound")
+            .order_by(models.Message.created_at.desc())
+            .first()
+        )
+        body = (latest_msg.raw_body if latest_msg else "") or ""
+        att_names = [a.get("filename", "") for a in (latest_msg.attachments_json or [])] if latest_msg else []
+
+        cls_res, cls_model, budget_exhausted = ai_service.classify_uncertain_email(
+            db=db,
+            pipeline_name=pipeline.name,
+            pipeline_category=pipeline.category,
+            trigger_keywords=list(pipeline.trigger_keywords or []),
+            sender_email=app.sender_email,
+            subject=app.subject or "",
+            body=body,
+            attachment_names=att_names,
+        )
+        if budget_exhausted:
+            still_waiting += 1
+            break
+
+        if not cls_res.get("relevant"):
+            app.current_state = ApplicationState.BLOCK2_REJECTED
+            app.retention_expires_at = datetime.now(timezone.utc) + timedelta(days=pipeline.data_retention_days)
+            rejected_by_ai += 1
+        else:
+            app.current_state = ApplicationState.RECEIVED
+            _run_blocks_1_and_2(db, pipeline, app, body, allow_ai=False)
+            processed += 1
 
     db.commit()
-    db.refresh(application)
+    remaining = (
+        db.query(models.Application)
+        .filter(models.Application.current_state == ApplicationState.WAITING_FOR_AI_BUDGET)
+        .count()
+    )
     return {
-        "status": "processed",
-        "application_id": application.id,
-        "pipeline_id": pipeline.id,
-        "current_state": application.current_state,
-        "overall_score": application.overall_score,
-        "details": result,
+        "processed": processed,
+        "rejected_by_ai": rejected_by_ai,
+        "still_waiting_for_ai": remaining,
     }
 
 
@@ -718,6 +1123,8 @@ def evaluate_and_advance_qa(
         answers=answers,
         raw_reply_text=raw_reply_text,
         qa_pass_threshold=pipeline.qa_pass_threshold,
+        db=db,
+        allow_ai=True,
     )
 
     screening.block3_answers = answers or {"raw_email_reply": raw_reply_text or ""}

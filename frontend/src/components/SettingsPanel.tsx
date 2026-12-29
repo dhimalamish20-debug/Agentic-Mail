@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, Copy, KeyRound, RefreshCw, Server, ShieldCheck } from "lucide-react";
-import { api, AuthUser, SecuritySettings, SystemStatus } from "@/lib/api";
+import { Ban, Check, Copy, KeyRound, Plus, RefreshCw, Server, ShieldCheck, Trash2 } from "lucide-react";
+import { api, AuthUser, BlockedRule, SecuritySettings, SystemStatus } from "@/lib/api";
 import { Button, FieldLabel, Input, PageHeader, Select, Surface } from "./ui/Primitives";
 
 interface Props {
@@ -24,25 +24,47 @@ export function SettingsPanel({ currentUser, systemStatus, onUpdated, onToast }:
   const [emailFrom, setEmailFrom] = useState("");
   const [slackWebhook, setSlackWebhook] = useState("");
 
+  const [dailyReqLimit, setDailyReqLimit] = useState("200");
+  const [dailyTokLimit, setDailyTokLimit] = useState("500000");
+  const [monthlyBudgetCents, setMonthlyBudgetCents] = useState("1000");
+  const [rejectThreshold, setRejectThreshold] = useState("-15");
+  const [acceptThreshold, setAcceptThreshold] = useState("35");
+
+  const [blockedRules, setBlockedRules] = useState<BlockedRule[]>([]);
+  const [newRuleType, setNewRuleType] = useState<"domain" | "sender">("domain");
+  const [newRulePattern, setNewRulePattern] = useState("");
+  const [newRuleReason, setNewRuleReason] = useState("");
+
   const [busy, setBusy] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
 
   async function refresh() {
     if (!isAdmin) return;
-    const s = await api.getSecuritySettings();
+    const [s, rules] = await Promise.all([api.getSecuritySettings(), api.listBlockedRules()]);
     setSec(s);
+    setBlockedRules(rules);
     setLlmProvider((s.llm_provider as "auto" | "gemini" | "openai" | "local") || "auto");
+    if (s.ai_daily_request_limit !== undefined) setDailyReqLimit(String(s.ai_daily_request_limit));
+    if (s.ai_daily_token_limit !== undefined) setDailyTokLimit(String(s.ai_daily_token_limit));
+    if (s.ai_monthly_budget_cents !== undefined) setMonthlyBudgetCents(String(s.ai_monthly_budget_cents));
+    if (s.filter_reject_threshold !== undefined) setRejectThreshold(String(s.filter_reject_threshold));
+    if (s.filter_auto_accept_threshold !== undefined) setAcceptThreshold(String(s.filter_auto_accept_threshold));
   }
 
   useEffect(() => {
     if (!isAdmin) return;
     let active = true;
-    api
-      .getSecuritySettings()
-      .then((s) => {
+    Promise.all([api.getSecuritySettings(), api.listBlockedRules()])
+      .then(([s, rules]) => {
         if (!active) return;
         setSec(s);
+        setBlockedRules(rules);
         setLlmProvider((s.llm_provider as "auto" | "gemini" | "openai" | "local") || "auto");
+        if (s.ai_daily_request_limit !== undefined) setDailyReqLimit(String(s.ai_daily_request_limit));
+        if (s.ai_daily_token_limit !== undefined) setDailyTokLimit(String(s.ai_daily_token_limit));
+        if (s.ai_monthly_budget_cents !== undefined) setMonthlyBudgetCents(String(s.ai_monthly_budget_cents));
+        if (s.filter_reject_threshold !== undefined) setRejectThreshold(String(s.filter_reject_threshold));
+        if (s.filter_auto_accept_threshold !== undefined) setAcceptThreshold(String(s.filter_auto_accept_threshold));
       })
       .catch(() => {});
     return () => {
@@ -63,6 +85,11 @@ export function SettingsPanel({ currentUser, systemStatus, onUpdated, onToast }:
         email_from_address: emailFrom || undefined,
         slack_webhook_url: slackWebhook || undefined,
         rotate_webhook_secret: rotateWebhook,
+        ai_daily_request_limit: Number(dailyReqLimit) || 200,
+        ai_daily_token_limit: Number(dailyTokLimit) || 500000,
+        ai_monthly_budget_cents: Number(monthlyBudgetCents) || 1000,
+        filter_reject_threshold: Number(rejectThreshold),
+        filter_auto_accept_threshold: Number(acceptThreshold),
       });
       setGeminiKey("");
       setOpenaiKey("");
@@ -73,6 +100,40 @@ export function SettingsPanel({ currentUser, systemStatus, onUpdated, onToast }:
       onUpdated();
     } catch (err: unknown) {
       onToast("error", err instanceof Error ? err.message : "Failed to save settings");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddBlockedRule(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newRulePattern.trim()) return;
+    setBusy(true);
+    try {
+      await api.createBlockedRule({
+        rule_type: newRuleType,
+        pattern: newRulePattern.trim(),
+        reason: newRuleReason.trim() || undefined,
+      });
+      setNewRulePattern("");
+      setNewRuleReason("");
+      onToast("success", "Blocked rule added (zero-AI early rejection active)");
+      await refresh();
+    } catch (err: unknown) {
+      onToast("error", err instanceof Error ? err.message : "Failed to add blocked rule");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteBlockedRule(id: number) {
+    setBusy(true);
+    try {
+      await api.deleteBlockedRule(id);
+      onToast("info", "Blocked rule removed");
+      await refresh();
+    } catch (err: unknown) {
+      onToast("error", err instanceof Error ? err.message : "Failed to remove rule");
     } finally {
       setBusy(false);
     }
@@ -222,6 +283,61 @@ export function SettingsPanel({ currentUser, systemStatus, onUpdated, onToast }:
                   </div>
                 </div>
 
+                <div className="border-t border-[#efefec] pt-4 space-y-4">
+                  <div className="text-[12px] font-semibold text-[#141413]">
+                    AI API Budget Limits &amp; Local Pre-Filter Thresholds
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <div>
+                      <FieldLabel>Daily AI Requests Cap</FieldLabel>
+                      <Input
+                        type="number"
+                        min={0}
+                        value={dailyReqLimit}
+                        onChange={(e) => setDailyReqLimit(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <FieldLabel>Daily Token Cap</FieldLabel>
+                      <Input
+                        type="number"
+                        min={0}
+                        value={dailyTokLimit}
+                        onChange={(e) => setDailyTokLimit(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <FieldLabel>Monthly Spend Cap (cents)</FieldLabel>
+                      <Input
+                        type="number"
+                        min={0}
+                        value={monthlyBudgetCents}
+                        onChange={(e) => setMonthlyBudgetCents(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <FieldLabel hint="Default -15">Deterministic Reject Score (&le;)</FieldLabel>
+                      <Input
+                        type="number"
+                        max={0}
+                        value={rejectThreshold}
+                        onChange={(e) => setRejectThreshold(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <FieldLabel hint="Default 35">Auto-Accept No-AI Score (&ge;)</FieldLabel>
+                      <Input
+                        type="number"
+                        min={10}
+                        value={acceptThreshold}
+                        onChange={(e) => setAcceptThreshold(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 <div className="pt-1">
                   <Button type="submit" variant="primary" size="md" disabled={busy}>
                     <ShieldCheck className="h-3.5 w-3.5" />
@@ -231,6 +347,78 @@ export function SettingsPanel({ currentUser, systemStatus, onUpdated, onToast }:
               </form>
             )}
           </Surface>
+
+          {isAdmin && (
+            <Surface className="mt-6 p-5 space-y-4">
+              <div>
+                <h2 className="flex items-center gap-2 text-[14px] font-semibold text-[#141413]">
+                  <Ban className="h-4 w-4 text-[#575752]" />
+                  Deterministic Blocklist (0 AI Cost)
+                </h2>
+                <p className="mt-0.5 text-[12px] text-[#7a7a73]">
+                  Emails from these senders or domains are immediately rejected before any LLM or parser runs.
+                </p>
+              </div>
+              <form onSubmit={handleAddBlockedRule} className="grid gap-2.5 sm:grid-cols-12">
+                <div className="sm:col-span-3">
+                  <Select
+                    value={newRuleType}
+                    onChange={(e) => setNewRuleType(e.target.value as "domain" | "sender")}
+                  >
+                    <option value="domain">Domain</option>
+                    <option value="sender">Sender Email</option>
+                  </Select>
+                </div>
+                <div className="sm:col-span-4">
+                  <Input
+                    value={newRulePattern}
+                    onChange={(e) => setNewRulePattern(e.target.value)}
+                    placeholder={newRuleType === "domain" ? "spamdomain.com" : "promo@spam.com"}
+                    required
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <Input
+                    value={newRuleReason}
+                    onChange={(e) => setNewRuleReason(e.target.value)}
+                    placeholder="Reason (optional)"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <Button type="submit" variant="secondary" size="md" className="w-full" disabled={busy}>
+                    <Plus className="h-3.5 w-3.5" />
+                    Block
+                  </Button>
+                </div>
+              </form>
+
+              {blockedRules.length > 0 && (
+                <div className="divide-y divide-[#efefec] rounded-lg border border-[#e6e6e2]">
+                  {blockedRules.map((rule) => (
+                    <div key={rule.id} className="flex items-center justify-between gap-3 px-3.5 py-2 text-[12px]">
+                      <div className="min-w-0 flex-1">
+                        <span className="mr-2 rounded bg-[#f2f2ef] px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-[#575752]">
+                          {rule.rule_type}
+                        </span>
+                        <span className="font-mono font-medium text-[#141413]">{rule.pattern}</span>
+                        {rule.reason && (
+                          <span className="ml-2 text-[#8a8a83]">· {rule.reason}</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteBlockedRule(rule.id)}
+                        className="rounded p-1 text-[#8a8a83] hover:bg-[#fef2f2] hover:text-[#b91c1c]"
+                        title="Remove rule"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Surface>
+          )}
         </div>
 
         {/* Right 4 cols: Runtime Diagnostics + Webhook Secret */}

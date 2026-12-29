@@ -37,6 +37,11 @@ PERSISTABLE_SETTING_KEYS = {
     "RESEND_API_KEY",
     "POSTMARK_API_KEY",
     "BREVO_API_KEY",
+    "AI_DAILY_REQUEST_LIMIT",
+    "AI_DAILY_TOKEN_LIMIT",
+    "AI_MONTHLY_BUDGET_CENTS",
+    "FILTER_REJECT_THRESHOLD",
+    "FILTER_AUTO_ACCEPT_THRESHOLD",
 }
 
 
@@ -286,6 +291,26 @@ class Settings:
         self.MAX_FILE_SIZE: int = int(os.getenv("MAX_FILE_SIZE", str(10 * 1024 * 1024)))
         self.UPLOAD_DIR: Path = Path(os.getenv("UPLOAD_DIR", str(BASE_DIR / "uploads" / "resumes")))
         self.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+        # Zero-AI Pre-Filtering Thresholds (Rule 3 — documented & empirically tested)
+        # <= FILTER_REJECT_THRESHOLD: deterministic reject (0 AI calls)
+        # >= FILTER_AUTO_ACCEPT_THRESHOLD: high-confidence relevant (proceed without LLM pre-classification)
+        # Between thresholds: uncertain zone (eligible for centralized AI Gateway)
+        self.FILTER_REJECT_THRESHOLD: int = int(os.getenv("FILTER_REJECT_THRESHOLD", "-15"))
+        self.FILTER_AUTO_ACCEPT_THRESHOLD: int = int(os.getenv("FILTER_AUTO_ACCEPT_THRESHOLD", "35"))
+        self.CLASSIFICATION_CACHE_TTL_HOURS: int = int(os.getenv("CLASSIFICATION_CACHE_TTL_HOURS", "168"))  # 7 days
+
+        # Centralized AI API Budget & Gateway Protection (Rule 4)
+        self.AI_DAILY_REQUEST_LIMIT: int = int(os.getenv("AI_DAILY_REQUEST_LIMIT", "200"))
+        self.AI_DAILY_TOKEN_LIMIT: int = int(os.getenv("AI_DAILY_TOKEN_LIMIT", "500000"))
+        self.AI_MONTHLY_BUDGET_CENTS: int = int(os.getenv("AI_MONTHLY_BUDGET_CENTS", "1000"))  # $10.00/mo
+        self.AI_MAX_RETRIES: int = int(os.getenv("AI_MAX_RETRIES", "2"))
+
+        # Spam Flood & Rate-Limiting Protection (Rule 6)
+        self.RATE_LIMIT_PER_SENDER_PER_MIN: int = int(os.getenv("RATE_LIMIT_PER_SENDER_PER_MIN", "10"))
+        self.RATE_LIMIT_PER_ACCOUNT_PER_MIN: int = int(os.getenv("RATE_LIMIT_PER_ACCOUNT_PER_MIN", "120"))
+        self.MAX_ATTACHMENTS_PER_EMAIL: int = int(os.getenv("MAX_ATTACHMENTS_PER_EMAIL", "5"))
+        self.MAX_CONCURRENT_INGEST_WORKERS: int = int(os.getenv("MAX_CONCURRENT_INGEST_WORKERS", "8"))
 
     def active_llm_provider(self) -> str:
         if self.LLM_PROVIDER in {"gemini", "openai", "local"}:

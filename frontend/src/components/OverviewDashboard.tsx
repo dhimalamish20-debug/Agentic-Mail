@@ -1,17 +1,22 @@
 "use client";
 
+import { useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Cpu,
   EyeOff,
   GitBranch,
   Inbox,
   Mail,
+  Play,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import {
+  api,
   AnalyticsSummary,
   ApplicationSummary,
   ApprovalLog,
@@ -31,6 +36,8 @@ interface Props {
   onNavigate: (section: NavSection) => void;
   onSelectApplication: (appId: number) => void;
   onSeedDemo: () => void;
+  onRefresh: () => void;
+  onToast: (type: "success" | "error" | "info", message: string) => void;
   seeding: boolean;
 }
 
@@ -43,8 +50,27 @@ export function OverviewDashboard({
   onNavigate,
   onSelectApplication,
   onSeedDemo,
+  onRefresh,
+  onToast,
   seeding,
 }: Props) {
+  const [replayingBudget, setReplayingBudget] = useState(false);
+
+  async function handleProcessPendingBudget() {
+    setReplayingBudget(true);
+    try {
+      const res = await api.processPendingBudgetEmails();
+      onToast(
+        "success",
+        `Processed ${res.processed} queued email(s). ${res.still_waiting_for_ai} still waiting for AI budget.`
+      );
+      onRefresh();
+    } catch (e: unknown) {
+      onToast("error", e instanceof Error ? e.message : "Failed to process pending AI queue");
+    } finally {
+      setReplayingBudget(false);
+    }
+  }
   const total = analytics?.total_applications ?? applications.length;
   const awaiting = analytics?.counts.awaiting_approval ?? 0;
   const inProgress = analytics?.counts.in_progress ?? 0;
@@ -166,6 +192,146 @@ export function OverviewDashboard({
           ))}
         </div>
       </Surface>
+
+      {/* Zero-AI Pre-Filter & API Budget Protection (Real DB Metrics — Rule 7) */}
+      {analytics?.filter_metrics && (() => {
+        const fm = analytics.filter_metrics;
+        const dailyLimit = Math.max(1, fm.daily_ai_request_limit);
+        const budgetUsedPct = Math.min(100, Math.round((fm.ai_requests_used / dailyLimit) * 100));
+        return (
+          <Surface className="overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#efefec] px-5 py-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#047857]" />
+                <div>
+                  <h2 className="text-[13.5px] font-semibold text-[#141413]">
+                    Zero-AI Pre-Filter &amp; API Budget Protection
+                  </h2>
+                  <p className="text-[11.5px] text-[#7a7a73]">
+                    Deterministic spam shielding, per-pipeline caching, and centralized AI gateway quotas.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {fm.circuit_open && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-[#fef2f2] px-2 py-0.5 text-[11px] font-medium text-[#b91c1c]">
+                    <ShieldAlert className="h-3 w-3" />
+                    Quota Cooldown Active
+                  </span>
+                )}
+                {fm.emails_waiting_for_ai > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={handleProcessPendingBudget}
+                    disabled={replayingBudget}
+                  >
+                    <Play className="h-3 w-3" />
+                    {replayingBudget
+                      ? "Processing..."
+                      : `Process ${fm.emails_waiting_for_ai} Pending`}
+                  </Button>
+                )}
+                <Button variant="ghost" size="xs" onClick={() => onNavigate("settings")}>
+                  <Cpu className="h-3 w-3" />
+                  Budget Limits
+                </Button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 divide-y divide-[#efefec] sm:grid-cols-3 lg:grid-cols-9 lg:divide-x lg:divide-y-0">
+              {[
+                {
+                  label: "Total Received",
+                  value: String(fm.total_emails_received),
+                  sub: "Pre-filter events",
+                },
+                {
+                  label: "Rejected Pre-AI",
+                  value: String(fm.rejected_before_ai),
+                  sub: `${fm.duplicates_ignored} dup · ${fm.rate_limited} RL`,
+                },
+                {
+                  label: "Accepted No-AI",
+                  value: String(fm.accepted_without_ai),
+                  sub: "High confidence",
+                  accent: "text-[#047857]",
+                },
+                {
+                  label: "Sent to AI",
+                  value: String(fm.sent_for_ai_classification),
+                  sub: `${fm.cache_hits} cache hits`,
+                },
+                {
+                  label: "AI Avoided",
+                  value: String(fm.ai_requests_avoided),
+                  sub: "Zero-cost checks",
+                  accent: "text-[#047857]",
+                },
+                {
+                  label: "AI Used Today",
+                  value: String(fm.ai_requests_used),
+                  sub: `of ${fm.daily_ai_request_limit} limit`,
+                },
+                {
+                  label: "Daily Budget Left",
+                  value: String(fm.remaining_daily_ai_budget),
+                  sub: `$${(fm.monthly_cost_cents / 100).toFixed(2)} / $${(fm.monthly_budget_cents / 100).toFixed(2)} mo`,
+                  accent:
+                    fm.remaining_daily_ai_budget === 0 ? "text-[#b91c1c]" : "text-[#141413]",
+                },
+                {
+                  label: "Waiting for AI",
+                  value: String(fm.emails_waiting_for_ai),
+                  sub: fm.emails_waiting_for_ai > 0 ? "Preserved safely" : "Queue empty",
+                  accent: fm.emails_waiting_for_ai > 0 ? "text-[#b45309]" : "text-[#141413]",
+                },
+                {
+                  label: "Spam Caught",
+                  value: `${fm.spam_detection_rate}%`,
+                  sub: `${fm.requests_blocked_budget} budget blocks`,
+                },
+              ].map((stat) => (
+                <div key={stat.label} className="px-3.5 py-3">
+                  <div className="truncate text-[10.5px] font-medium text-[#7a7a73]">
+                    {stat.label}
+                  </div>
+                  <div
+                    className={`mt-1 font-mono text-[18px] font-semibold tracking-[-0.02em] tabular-nums ${
+                      stat.accent || "text-[#141413]"
+                    }`}
+                  >
+                    {stat.value}
+                  </div>
+                  <div className="mt-0.5 truncate text-[10.5px] text-[#8a8a83]">{stat.sub}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#efefec] bg-[#fbfbfa] px-5 py-2 text-[11px] text-[#7a7a73]">
+              <div className="flex items-center gap-3 flex-1 min-w-[200px]">
+                <span className="font-medium text-[#575752]">Daily AI Request Utilization</span>
+                <div className="h-1.5 w-36 overflow-hidden rounded-full bg-[#e6e6e2]">
+                  <div
+                    className={`h-full rounded-full ${
+                      budgetUsedPct >= 90
+                        ? "bg-[#dc2626]"
+                        : budgetUsedPct >= 70
+                        ? "bg-[#d97706]"
+                        : "bg-[#047857]"
+                    }`}
+                    style={{ width: `${budgetUsedPct}%` }}
+                  />
+                </div>
+                <span className="font-mono tabular-nums text-[#575752]">{budgetUsedPct}%</span>
+              </div>
+              <div className="font-mono text-[10.5px] text-[#8a8a83] tabular-nums">
+                Tokens today: {fm.tokens_used_today.toLocaleString()} / {fm.daily_token_limit.toLocaleString()}
+              </div>
+            </div>
+          </Surface>
+        );
+      })()}
 
       {/* Main 2-Column Executive Grid */}
       <div className="grid gap-6 lg:grid-cols-12">
