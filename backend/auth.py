@@ -9,10 +9,12 @@ Invite-Only Team Authentication & Security Layer (Zero External Crypto Dependenc
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -27,6 +29,28 @@ from database import SessionLocal
 
 PBKDF2_ITERATIONS = 260_000
 security_scheme = HTTPBearer(auto_error=False)
+
+# Simple thread-safe sliding-window rate limiter for auth endpoints (anti brute-force)
+_AUTH_RATE_LOCK = threading.Lock()
+_AUTH_ATTEMPTS: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
+AUTH_RATE_LIMIT_MAX = 15
+AUTH_RATE_LIMIT_WINDOW_SECONDS = 60
+
+
+def check_auth_rate_limit(request: Request) -> None:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    now = time.monotonic()
+    with _AUTH_RATE_LOCK:
+        bucket = _AUTH_ATTEMPTS[client_ip]
+        while bucket and (now - bucket[0]) > AUTH_RATE_LIMIT_WINDOW_SECONDS:
+            bucket.popleft()
+        if len(bucket) >= AUTH_RATE_LIMIT_MAX:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many authentication attempts. Please wait a minute and try again.",
+            )
+        bucket.append(now)
 
 
 def _b64url_encode(data: bytes) -> str:

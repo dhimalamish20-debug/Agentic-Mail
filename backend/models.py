@@ -5,6 +5,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     JSON,
+    LargeBinary,
     String,
     Text,
 )
@@ -51,6 +52,22 @@ class ApplicationState:
 
 
 # ==========================================
+# PERSISTENT DOCUMENT STORAGE (SURVIVES EPHEMERAL CLOUD RESTARTS)
+# ==========================================
+
+class StoredDocument(Base):
+    __tablename__ = "stored_documents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    filename = Column(String(255), nullable=False)
+    content_type = Column(String(120), nullable=False, default="application/octet-stream")
+    size_bytes = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False, index=True)
+    data = Column(LargeBinary, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+# ==========================================
 # LEGACY MODELS (PRESERVED FOR COMPATIBILITY)
 # ==========================================
 
@@ -61,8 +78,11 @@ class Applicant(Base):
     full_name = Column(String(255), nullable=True)
     email = Column(String(255), unique=True, index=True, nullable=False)
     resume_path = Column(String(500), nullable=True)
+    document_id = Column(Integer, ForeignKey("stored_documents.id"), nullable=True)
     status = Column(String(50), default="pending")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    document = relationship("StoredDocument")
 
 
 class Email(Base):
@@ -187,6 +207,7 @@ class Application(Base):
 
     resume_path = Column(String(500), nullable=True)
     resume_filename = Column(String(255), nullable=True)
+    document_id = Column(Integer, ForeignKey("stored_documents.id"), nullable=True)
 
     pre_drafted_subject = Column(String(500), nullable=True)
     pre_drafted_reply = Column(Text, nullable=True)
@@ -198,6 +219,7 @@ class Application(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     pipeline = relationship("Pipeline", back_populates="applications")
+    document = relationship("StoredDocument")
     messages = relationship("Message", back_populates="application", order_by="Message.created_at", cascade="all, delete-orphan")
     screening = relationship("Screening", back_populates="application", uselist=False, cascade="all, delete-orphan")
     approval_logs = relationship("ApprovalLog", back_populates="application", order_by="ApprovalLog.created_at.desc()", cascade="all, delete-orphan")

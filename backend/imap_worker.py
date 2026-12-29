@@ -246,9 +246,8 @@ class ImapInboxWorker:
             if self._thread and self._thread.is_alive():
                 return
             self._stop_event.clear()
-            if only_new_from_now:
-                self._capture_high_water_uid()
-            else:
+            self._only_new_from_now = only_new_from_now
+            if not only_new_from_now:
                 self.min_uid = 0
             self.running = True
             self._thread = threading.Thread(target=self._run_loop, name="agentic-mail-imap", daemon=True)
@@ -264,6 +263,9 @@ class ImapInboxWorker:
             self._thread = None
 
     def _run_loop(self) -> None:
+        # Capture high-water UID inside background thread so FastAPI startup/healthchecks are never blocked
+        if getattr(self, "_only_new_from_now", True) and self.min_uid is None:
+            self._capture_high_water_uid()
         while not self._stop_event.is_set():
             try:
                 self.poll_once(include_today_unseen=False)

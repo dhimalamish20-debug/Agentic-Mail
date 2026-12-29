@@ -1,5 +1,27 @@
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
+const CONFIGURED_API_URL = (
+  process.env.NEXT_PUBLIC_API_URL ||
+  process.env.NEXT_PUBLIC_API_BASE_URL ||
+  ""
+)
+  .trim()
+  .replace(/\/$/, "");
+
+export function getApiBaseUrl(): string {
+  if (CONFIGURED_API_URL) {
+    return CONFIGURED_API_URL;
+  }
+  // Safe fallback for local development only — never silently call localhost from a live production host
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "http://localhost:8000";
+    }
+    return "";
+  }
+  return process.env.NODE_ENV === "production" ? "" : "http://localhost:8000";
+}
+
+export const API_BASE = getApiBaseUrl();
 
 const TOKEN_STORAGE_KEY = "agentic_mail_access_token";
 
@@ -297,8 +319,14 @@ export interface DigestPreview {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const baseUrl = getApiBaseUrl();
+  if (!baseUrl) {
+    throw new Error(
+      "Backend API URL is not configured. Set NEXT_PUBLIC_API_URL in Vercel Environment Variables to your Render backend URL and redeploy."
+    );
+  }
   const token = getAuthToken();
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${baseUrl}${path}`, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
@@ -477,5 +505,8 @@ export const api = {
   disconnectMailbox: () =>
     request<{ message: string; status: MailboxStatus }>("/mailbox/disconnect", { method: "POST" }),
 
-  resumeDownloadUrl: (applicationId: number) => `${API_BASE}/applications/${applicationId}/resume`,
+  resumeDownloadUrl: (applicationId: number) => {
+    const baseUrl = getApiBaseUrl();
+    return baseUrl ? `${baseUrl}/applications/${applicationId}/resume` : "";
+  },
 };

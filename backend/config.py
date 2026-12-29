@@ -1,9 +1,62 @@
 import os
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE_PATH = BASE_DIR / ".env"
+
+INSECURE_SECRET_PLACEHOLDERS = {
+    "",
+    "change-me-in-backend-env-before-deploying",
+    "replace-with-a-long-random-secret",
+    "change-this-to-a-long-random-secret",
+    "agentic-mail-dev-secret-change-in-production",
+}
+
+DEFAULT_VERCEL_FRONTEND = "https://agentic-mail-ashy.vercel.app"
+DEFAULT_DEV_ORIGINS = ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+
+def normalize_database_url(raw_url: str) -> str:
+    """
+    Normalizes Render / Railway / Supabase / Neon PostgreSQL URLs for SQLAlchemy + psycopg v3.
+    - Converts postgres:// and postgresql:// -> postgresql+psycopg://
+    - Adds sslmode=require automatically for external Render PostgreSQL hostnames (*.render.com)
+      if sslmode is not already present.
+    """
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host.endswith((".render.com", ".supabase.co", ".pooler.supabase.com", ".neon.tech")):
+        query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        if "sslmode" not in query_params:
+            query_params["sslmode"] = "require"
+            url = urlunparse(parsed._replace(query=urlencode(query_params)))
+
+    return url
+
+
+def redact_database_url(url: str) -> str:
+    """Returns a safe log representation of DATABASE_URL with password stripped."""
+    if not url:
+        return "<unset>"
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "unknown-host"
+        port = f":{parsed.port}" if parsed.port else ""
+        db = parsed.path or ""
+        return f"{parsed.scheme}://{host}{port}{db}"
+    except Exception:
+        return "<invalid-database-url>"
 
 
 class Settings:
@@ -11,75 +64,132 @@ class Settings:
         self.reload()
 
     def reload(self) -> None:
-        load_dotenv(ENV_FILE_PATH, override=True)
-
-        # Database URL — auto-normalizes Railway/Render/Neon/Supabase postgres:// URLs for psycopg v3
-        raw_db_url = os.getenv(
-            "DATABASE_URL",
-            "postgresql+psycopg://postgres:CHANGE_ME@localhost:5432/agentic_mail",
-        ).strip()
-        if raw_db_url.startswith("postgres://"):
-            raw_db_url = "postgresql+psycopg://" + raw_db_url[len("postgres://") :]
-        elif raw_db_url.startswith("postgresql://"):
-            raw_db_url = "postgresql+psycopg://" + raw_db_url[len("postgresql://") :]
-        self.DATABASE_URL: str = raw_db_url
-        self.FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
-        self.BACKEND_URL: str = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
-        self.CORS_ORIGINS: list[str] = [
-            o.strip().rstrip("/")
-            for o in os.getenv(
-                "CORS_ORIGINS",
-                f"http://localhost:3000,http://127.0.0.1:3000,{self.FRONTEND_URL}",
-            ).split(",")
-            if o.strip()
-        ]
-
-        # Security Secrets (stored in .env / Railway env vars)
-        self.APP_SECRET_KEY: str = os.getenv(
-            "APP_SECRET_KEY", "change-me-in-backend-env-before-deploying"
+        # Production environment variables (Render, Railway, etc.) ALWAYS take priority.
+        # Only load local backend/.env in non-production environments (and never override explicit OS env vars).
+        is_cloud_prod = bool(
+            os.getenv("RENDER")
+            or os.getenv("RAILWAY_ENVIRONMENT")
+            or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
         )
+        if not is_cloud_prod and ENV_FILE_PATH.exists():
+            load_dotenv(ENV_FILE_PATH, override=False)
+
+        self.ENVIRONMENT: str = os.getenv(
+            "ENVIRONMENT",
+            "production" if is_cloud_prod else "development",
+        ).strip().lower()
+        self.IS_PRODUCTION: bool = self.ENVIRONMENT == "production" or bool(os.getenv("RENDER"))
+
+        # Database URL — NEVER silently fall back to localhost in production
+        raw_db_url = os.getenv("DATABASE_URL", "").strip()
+        if not raw_db_url:
+            if self.IS_PRODUCTION:
+                raise RuntimeError(
+                    "DATABASE_URL environment variable is required in production. "
+                    "Attach a Render PostgreSQL database and set DATABASE_URL in Render Environment Variables."
+                )
+            # Local development fallback only
+            raw_db_url = "postgresql+psycopg://postgres:CHANGE_ME@localhost:5432/agentic_mail"
+
+        self.DATABASE_URL: str = normalize_database_url(raw_db_url)
+        if self.IS_PRODUCTION:
+            parsed_host = (urlparse(self.DATABASE_URL).hostname or "").lower()
+            if parsed_host in {"localhost", "127.0.0.1", "::1"}:
+                raise RuntimeError(
+                    "DATABASE_URL points to localhost in production. "
+                    "Configure Render's PostgreSQL Internal/External Database URL in DATABASE_URL."
+                )
+
+        # Public URLs (Render automatically provides RENDER_EXTERNAL_URL)
+        self.FRONTEND_URL: str = os.getenv(
+            "FRONTEND_URL",
+            DEFAULT_VERCEL_FRONTEND if self.IS_PRODUCTION else "http://localhost:3000",
+        ).strip().rstrip("/")
+        self.BACKEND_URL: str = (
+            os.getenv("BACKEND_URL")
+            or os.getenv("RENDER_EXTERNAL_URL")
+            or "http://localhost:8000"
+        ).strip().rstrip("/")
+
+        # Strict CORS allowlist (never '*' in production)
+        cors_env = os.getenv("CORS_ORIGINS", "").strip()
+        origins: list[str] = []
+        if cors_env:
+            for item in cors_env.split(","):
+                cleaned = item.strip().rstrip("/")
+                if cleaned and cleaned != "*":
+                    origins.append(cleaned)
+        else:
+            origins.extend([DEFAULT_VERCEL_FRONTEND, *DEFAULT_DEV_ORIGINS])
+
+        if self.FRONTEND_URL and self.FRONTEND_URL != "*":
+            origins.append(self.FRONTEND_URL)
+        if not self.IS_PRODUCTION:
+            origins.extend(DEFAULT_DEV_ORIGINS)
+        if DEFAULT_VERCEL_FRONTEND not in origins:
+            origins.append(DEFAULT_VERCEL_FRONTEND)
+
+        # Deduplicate while preserving order
+        self.CORS_ORIGINS: list[str] = list(dict.fromkeys(origins))
+
+        # Security Secrets — fail fast in production if missing or placeholder
+        self.APP_SECRET_KEY: str = os.getenv("APP_SECRET_KEY", "").strip()
+        if self.IS_PRODUCTION and (
+            self.APP_SECRET_KEY in INSECURE_SECRET_PLACEHOLDERS or len(self.APP_SECRET_KEY) < 24
+        ):
+            raise RuntimeError(
+                "APP_SECRET_KEY must be set to a strong random secret (at least 24 characters) "
+                "in production environment variables."
+            )
+        if not self.APP_SECRET_KEY:
+            self.APP_SECRET_KEY = "local-dev-only-secret-key-do-not-use-in-prod"
+
         self.WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "").strip()
         self.AUTH_TOKEN_TTL_HOURS: int = int(os.getenv("AUTH_TOKEN_TTL_HOURS", "168"))  # 7 days
 
         # AI / LLM Tiered Configuration (Setback #8)
-        self.LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "auto").lower()
-        self.GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
-        self.GEMINI_FAST_MODEL: str = os.getenv("GEMINI_FAST_MODEL", "gemini-2.5-flash")
-        self.GEMINI_REASONING_MODEL: str = os.getenv("GEMINI_REASONING_MODEL", "gemini-2.5-pro")
+        self.LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "auto").strip().lower()
+        self.GEMINI_API_KEY: str = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")).strip()
+        self.GEMINI_FAST_MODEL: str = os.getenv("GEMINI_FAST_MODEL", "gemini-2.5-flash").strip()
+        self.GEMINI_REASONING_MODEL: str = os.getenv("GEMINI_REASONING_MODEL", "gemini-2.5-pro").strip()
 
-        self.OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
-        self.OPENAI_FAST_MODEL: str = os.getenv("OPENAI_FAST_MODEL", "gpt-4o-mini")
-        self.OPENAI_REASONING_MODEL: str = os.getenv("OPENAI_REASONING_MODEL", "gpt-4o")
+        self.OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
+        self.OPENAI_FAST_MODEL: str = os.getenv("OPENAI_FAST_MODEL", "gpt-4o-mini").strip()
+        self.OPENAI_REASONING_MODEL: str = os.getenv("OPENAI_REASONING_MODEL", "gpt-4o").strip()
 
-        # Live IMAP Auto-Inbox Sync
-        self.IMAP_HOST: str = os.getenv("IMAP_HOST", "")
+        # Live IMAP Auto-Inbox Sync (optional — missing credentials never crash startup)
+        self.IMAP_HOST: str = os.getenv("IMAP_HOST", "").strip()
         self.IMAP_PORT: int = int(os.getenv("IMAP_PORT", "993"))
-        self.IMAP_USER: str = os.getenv("IMAP_USER", "")
-        self.IMAP_PASSWORD: str = os.getenv("IMAP_PASSWORD", "")
-        self.IMAP_FOLDER: str = os.getenv("IMAP_FOLDER", "INBOX")
+        self.IMAP_USER: str = os.getenv("IMAP_USER", "").strip()
+        self.IMAP_PASSWORD: str = os.getenv("IMAP_PASSWORD", "").strip()
+        self.IMAP_FOLDER: str = os.getenv("IMAP_FOLDER", "INBOX").strip()
         self.IMAP_POLL_SECONDS: int = max(5, int(os.getenv("IMAP_POLL_SECONDS", "15")))
-        self.IMAP_ENABLED: bool = os.getenv("IMAP_ENABLED", "auto").lower() in {"true", "1", "yes"} or (
-            os.getenv("IMAP_ENABLED", "auto").lower() == "auto"
+        imap_flag = os.getenv("IMAP_ENABLED", "auto").strip().lower()
+        self.IMAP_ENABLED: bool = (
+            imap_flag in {"true", "1", "yes"}
+            and bool(self.IMAP_HOST and self.IMAP_USER and self.IMAP_PASSWORD)
+        ) or (
+            imap_flag == "auto"
             and bool(self.IMAP_HOST and self.IMAP_USER and self.IMAP_PASSWORD)
         )
 
         # Outbound Email Delivery
-        self.EMAIL_PROVIDER: str = os.getenv("EMAIL_PROVIDER", "auto").lower()
-        self.RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "")
-        self.POSTMARK_API_KEY: str = os.getenv("POSTMARK_API_KEY", "")
+        self.EMAIL_PROVIDER: str = os.getenv("EMAIL_PROVIDER", "auto").strip().lower()
+        self.RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()
+        self.POSTMARK_API_KEY: str = os.getenv("POSTMARK_API_KEY", "").strip()
 
-        self.SMTP_HOST: str = os.getenv("SMTP_HOST", "")
+        self.SMTP_HOST: str = os.getenv("SMTP_HOST", "").strip()
         self.SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
-        self.SMTP_USER: str = os.getenv("SMTP_USER", "") or self.IMAP_USER
-        self.SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "") or self.IMAP_PASSWORD
-        self.SMTP_USE_TLS: bool = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
+        self.SMTP_USER: str = (os.getenv("SMTP_USER", "") or self.IMAP_USER).strip()
+        self.SMTP_PASSWORD: str = (os.getenv("SMTP_PASSWORD", "") or self.IMAP_PASSWORD).strip()
+        self.SMTP_USE_TLS: bool = os.getenv("SMTP_USE_TLS", "true").strip().lower() == "true"
 
         default_from = self.SMTP_USER or self.IMAP_USER or "intake@agenticmail.local"
         env_from = os.getenv("EMAIL_FROM_ADDRESS", "").strip()
         self.EMAIL_FROM_ADDRESS: str = (
             env_from if (env_from and env_from != "intake@agenticmail.local") else default_from
         )
-        self.EMAIL_FROM_NAME: str = os.getenv("EMAIL_FROM_NAME", "Agentic Mail Assistant")
+        self.EMAIL_FROM_NAME: str = os.getenv("EMAIL_FROM_NAME", "Agentic Mail Assistant").strip()
         default_domain = (
             self.EMAIL_FROM_ADDRESS.split("@")[1]
             if "@" in self.EMAIL_FROM_ADDRESS
@@ -91,13 +201,13 @@ class Settings:
         )
 
         # Notifications
-        self.SLACK_WEBHOOK_URL: str = os.getenv("SLACK_WEBHOOK_URL", "")
-        self.DIGEST_RECIPIENT_EMAIL: str = os.getenv("DIGEST_RECIPIENT_EMAIL", "")
+        self.SLACK_WEBHOOK_URL: str = os.getenv("SLACK_WEBHOOK_URL", "").strip()
+        self.DIGEST_RECIPIENT_EMAIL: str = os.getenv("DIGEST_RECIPIENT_EMAIL", "").strip()
 
         # Safety & Storage Limits
         self.MAX_AI_OUTBOUND_PER_THREAD: int = int(os.getenv("MAX_AI_OUTBOUND_PER_THREAD", "2"))
         self.MAX_FILE_SIZE: int = int(os.getenv("MAX_FILE_SIZE", str(10 * 1024 * 1024)))
-        self.UPLOAD_DIR: Path = BASE_DIR / "uploads" / "resumes"
+        self.UPLOAD_DIR: Path = Path(os.getenv("UPLOAD_DIR", str(BASE_DIR / "uploads" / "resumes")))
         self.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
     def active_llm_provider(self) -> str:
@@ -131,28 +241,37 @@ class Settings:
         return "simulated"
 
     def save_env_updates(self, updates: dict[str, str]) -> None:
-        """Persist configuration updates cleanly to backend/.env (gitignored) and reload settings."""
-        existing_lines: list[str] = []
-        if ENV_FILE_PATH.exists():
-            existing_lines = ENV_FILE_PATH.read_text(encoding="utf-8").splitlines()
+        """
+        Applies runtime updates to os.environ immediately and persists to backend/.env
+        in local development (never allowing .env to overwrite production Render env vars on boot).
+        """
+        for key, val in updates.items():
+            os.environ[key] = val
 
-        remaining = dict(updates)
-        new_lines: list[str] = []
-        for line in existing_lines:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or "=" not in stripped:
-                new_lines.append(line)
-                continue
-            key = stripped.split("=", 1)[0].strip()
-            if key in remaining:
-                new_lines.append(f"{key}={remaining.pop(key)}")
-            else:
-                new_lines.append(line)
+        # Persist to .env for local dev convenience; in cloud containers remind admins to also set Render env vars
+        if not self.IS_PRODUCTION:
+            existing_lines: list[str] = []
+            if ENV_FILE_PATH.exists():
+                existing_lines = ENV_FILE_PATH.read_text(encoding="utf-8").splitlines()
 
-        for key, val in remaining.items():
-            new_lines.append(f"{key}={val}")
+            remaining = dict(updates)
+            new_lines: list[str] = []
+            for line in existing_lines:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    new_lines.append(line)
+                    continue
+                key = stripped.split("=", 1)[0].strip()
+                if key in remaining:
+                    new_lines.append(f"{key}={remaining.pop(key)}")
+                else:
+                    new_lines.append(line)
 
-        ENV_FILE_PATH.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            for key, val in remaining.items():
+                new_lines.append(f"{key}={val}")
+
+            ENV_FILE_PATH.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
         self.reload()
 
 

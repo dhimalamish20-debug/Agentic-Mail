@@ -37,5 +37,5 @@ Open `http://localhost:3000` â†’ complete the one-time **Founder Admin Setup** â
 ---
 
 ## Deploying 24/7 for Your Startup Team
-- **Backend + PostgreSQL (Railway / Render):** Deploy `backend/` (uses `backend/Dockerfile` or `backend/Procfile`). Set environment variables from `backend/.env.example`, including `FRONTEND_URL` and `CORS_ORIGINS` pointing to your Vercel URL.
-- **Frontend (Vercel):** Import this private repository, set Root Directory to `frontend`, and set `NEXT_PUBLIC_API_BASE_URL` to your Railway/Render backend URL.
+- **Backend + PostgreSQL (Render):** Deploy `backend/` using Python 3 (`pip install -r requirements.txt` / `uvicorn main:app --host 0.0.0.0 --port $PORT`) or the included `render.yaml` Blueprint. Configure `DATABASE_URL`, `ENVIRONMENT=production`, `APP_SECRET_KEY`, `WEBHOOK_SECRET`, `FRONTEND_URL`, and `CORS_ORIGINS`.
+- **Frontend (Vercel):** Import this private repository, set Root Directory to `frontend`, and set `NEXT_PUBLIC_API_URL` to your Render backend URL.

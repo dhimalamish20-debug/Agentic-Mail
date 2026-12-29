@@ -11,7 +11,10 @@ Implements the full 3-Block State-Driven Email Screening & Human Approval Bluepr
 from __future__ import annotations
 
 import base64
+import hashlib
+import html
 import json
+import logging
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -21,7 +24,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
@@ -33,9 +36,9 @@ import pipeline_engine
 from candidate_extractor import extract_candidate_details
 from config import settings
 from criteria_schemas import ScreeningCriteriaCreate, ScreeningCriteriaResponse
-from database import Base, SessionLocal, engine
+from database import SessionLocal, check_database_health, init_database
 from models import ApplicationState
-from resume_parser import extract_resume_text
+from resume_parser import extract_document_bytes, extract_resume_text, validate_uploaded_document
 from schemas import (
     AISettingsUpdateRequest,
     AcceptInviteRequest,
@@ -75,11 +78,15 @@ def experience_to_days(value: int, unit: str) -> int:
 
 
 # ==========================================
-# FASTAPI APPLICATION & DB INIT
+# FASTAPI APPLICATION & LIFESPAN DB INIT
 # ==========================================
+
+logger = logging.getLogger("agentic_mail")
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    init_database()
     if settings.IMAP_ENABLED:
         imap_worker.imap_worker.start(only_new_from_now=True)
     yield
@@ -89,19 +96,26 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Agentic Mail API",
     description="AI-powered 3-block email screening and human-in-the-loop approval assistant",
-    version="2.2.0",
+    version="2.3.0",
     lifespan=lifespan,
 )
 
-Base.metadata.create_all(bind=engine)
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=list(set(settings.CORS_ORIGINS + [settings.FRONTEND_URL])),
+    allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Webhook-Secret", "X-Agentic-Secret"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 
 def get_db():
@@ -158,7 +172,7 @@ def _serialize_pipeline(db: Session, p: models.Pipeline) -> PipelineResponse:
 def _serialize_application_summary(app_obj: models.Application) -> ApplicationSummaryResponse:
     screening = app_obj.screening
     shadow_count = sum(1 for m in (app_obj.messages or []) if m.direction == "shadow_outbound")
-    has_resume = bool(app_obj.resume_path and Path(app_obj.resume_path).exists())
+    has_resume = bool(app_obj.document_id or (app_obj.resume_path and Path(app_obj.resume_path).exists()))
     signed_resume_url = (
         f"{settings.BACKEND_URL}/applications/{app_obj.id}/resume?download_token={auth.create_cv_download_token(app_obj.id)}"
         if has_resume
@@ -217,12 +231,28 @@ def _serialize_application_detail(app_obj: models.Application) -> ApplicationDet
 
 @app.get("/")
 def home():
-    return {"message": "Agentic Mail API", "status": "running", "version": "2.2.0"}
+    return {"message": "Agentic Mail API", "status": "running", "version": "2.3.0"}
 
 
 @app.get("/health")
 def health():
-    return {"status": "healthy", "application": "Agentic Mail"}
+    db_ok, db_error = check_database_health()
+    if not db_ok:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "degraded",
+                "application": "Agentic Mail",
+                "database": "unavailable",
+                "detail": db_error,
+            },
+        )
+    return {
+        "status": "healthy",
+        "application": "Agentic Mail",
+        "database": "connected",
+        "environment": settings.ENVIRONMENT,
+    }
 
 
 # ==========================================
@@ -238,7 +268,7 @@ def auth_status(db: Session = Depends(get_db)):
     }
 
 
-@app.post("/auth/setup")
+@app.post("/auth/setup", dependencies=[Depends(auth.check_auth_rate_limit)])
 def setup_founder_account(payload: FounderSetupRequest, db: Session = Depends(get_db)):
     """One-time Founder Admin account creation. Permanently locked once 1 user exists."""
     if db.query(models.User).count() > 0:
@@ -268,7 +298,7 @@ def setup_founder_account(payload: FounderSetupRequest, db: Session = Depends(ge
     }
 
 
-@app.post("/auth/login")
+@app.post("/auth/login", dependencies=[Depends(auth.check_auth_rate_limit)])
 def login_user(payload: LoginRequest, db: Session = Depends(get_db)):
     email_norm = payload.email.strip().lower()
     user = db.query(models.User).filter(models.User.email == email_norm).first()
@@ -302,7 +332,7 @@ def verify_invite_public(invite_token: str, db: Session = Depends(get_db)):
     return {"email": inv.email, "role": inv.role, "expires_at": inv.expires_at}
 
 
-@app.post("/auth/accept-invite")
+@app.post("/auth/accept-invite", dependencies=[Depends(auth.check_auth_rate_limit)])
 def accept_team_invite(payload: AcceptInviteRequest, db: Session = Depends(get_db)):
     inv = db.query(models.TeamInvite).filter(models.TeamInvite.token == payload.token).first()
     if not inv or inv.used or inv.expires_at < datetime.now(timezone.utc):
@@ -872,21 +902,18 @@ async def simulate_inbound_email_multipart(
 
     attachments: list[dict[str, Any]] = []
     if file is not None and file.filename:
-        ext = Path(file.filename).suffix.lower()
-        if ext not in ALLOWED_EXTENSIONS:
-            raise HTTPException(status_code=400, detail="Only PDF, DOCX, and TXT files are supported")
         raw = await file.read(MAX_FILE_SIZE + 1)
         await file.close()
-        if len(raw) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="File exceeds maximum allowed size")
-        if raw:
-            attachments.append(
-                {
-                    "filename": file.filename,
-                    "content_base64": base64.b64encode(raw).decode("ascii"),
-                    "content_type": file.content_type or "application/pdf",
-                }
-            )
+        valid, err_msg = validate_uploaded_document(file.filename, raw)
+        if not valid:
+            raise HTTPException(status_code=400, detail=err_msg or "Invalid uploaded document")
+        attachments.append(
+            {
+                "filename": Path(file.filename).name,
+                "content_base64": base64.b64encode(raw).decode("ascii"),
+                "content_type": file.content_type or "application/pdf",
+            }
+        )
     elif resume_text_override and resume_text_override.strip():
         attachments.append(
             {
@@ -988,7 +1015,19 @@ def download_application_resume(
         raise HTTPException(status_code=401, detail="Unauthorized CV download request")
 
     app_obj = db.query(models.Application).filter(models.Application.id == application_id).first()
-    if not app_obj or not app_obj.resume_path:
+    if not app_obj:
+        raise HTTPException(status_code=404, detail="No document stored for this application")
+
+    # Serve directly from persistent PostgreSQL StoredDocument first (survives Render restarts!)
+    if app_obj.document_id and app_obj.document:
+        safe_name = Path(app_obj.document.filename or "resume.pdf").name.replace('"', "")
+        return Response(
+            content=app_obj.document.data,
+            media_type=app_obj.document.content_type or "application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
+
+    if not app_obj.resume_path:
         raise HTTPException(status_code=404, detail="No document stored for this application")
     path = Path(app_obj.resume_path)
     if not path.exists():
@@ -1054,9 +1093,12 @@ async def simulate_cv_reply_for_waiting(
     if file is not None and file.filename:
         raw = await file.read(MAX_FILE_SIZE + 1)
         await file.close()
+        valid, err_msg = validate_uploaded_document(file.filename, raw)
+        if not valid:
+            raise HTTPException(status_code=400, detail=err_msg or "Invalid uploaded document")
         attachments.append(
             {
-                "filename": file.filename,
+                "filename": Path(file.filename).name,
                 "content_base64": base64.b64encode(raw).decode("ascii"),
                 "content_type": file.content_type or "application/pdf",
             }
@@ -1137,15 +1179,19 @@ def one_click_approval_handler(token: str = Query(...), db: Session = Depends(ge
     )
 
     color = "#16a34a" if action == "approve" else "#dc2626"
-    headline = "Approved & Final Email Auto-Sent!" if action == "approve" else "Candidate Rejected & Logged"
+    headline = "Approved &amp; Final Email Auto-Sent!" if action == "approve" else "Candidate Rejected &amp; Logged"
+    safe_candidate = html.escape(app_obj.sender_name or app_obj.sender_email or "")
+    safe_pipeline = html.escape(app_obj.pipeline.name if app_obj.pipeline else "")
+    safe_delivery = html.escape(log.delivery_status or "")
+    safe_frontend = html.escape(settings.FRONTEND_URL)
     return HTMLResponse(
         f"<html><body style='font-family:system-ui,sans-serif;background:#f8fafc;padding:48px'>"
         f"<div style='max-width:520px;margin:auto;background:white;border-radius:16px;padding:32px;box-shadow:0 4px 20px rgba(0,0,0,0.06)'>"
         f"<h2 style='color:{color};margin-top:0'>{headline}</h2>"
-        f"<p><strong>Candidate:</strong> {app_obj.sender_name or app_obj.sender_email}</p>"
-        f"<p><strong>Pipeline:</strong> {app_obj.pipeline.name}</p>"
-        f"<p><strong>Delivery Status:</strong> {log.delivery_status}</p>"
-        f"<p style='margin-top:24px'><a href='{settings.FRONTEND_URL}' style='display:inline-block;padding:10px 18px;background:#0f172a;color:white;border-radius:8px;text-decoration:none'>Open Agentic Mail Dashboard</a></p>"
+        f"<p><strong>Candidate:</strong> {safe_candidate}</p>"
+        f"<p><strong>Pipeline:</strong> {safe_pipeline}</p>"
+        f"<p><strong>Delivery Status:</strong> {safe_delivery}</p>"
+        f"<p style='margin-top:24px'><a href='{safe_frontend}' style='display:inline-block;padding:10px 18px;background:#0f172a;color:white;border-radius:8px;text-decoration:none'>Open Agentic Mail Dashboard</a></p>"
         f"</div></body></html>"
     )
 
@@ -1495,31 +1541,51 @@ async def upload_resume(
     applicant = db.query(models.Applicant).filter(models.Applicant.id == applicant_id).first()
     if applicant is None:
         raise HTTPException(status_code=404, detail="Applicant not found")
-    file_extension = Path(file.filename or "").suffix.lower()
+    safe_name = Path(file.filename or "").name
+    file_extension = Path(safe_name).suffix.lower()
     if file_extension not in {".pdf", ".docx"}:
         raise HTTPException(status_code=400, detail="Only PDF and DOCX files are allowed")
     file_content = await file.read(MAX_FILE_SIZE + 1)
-    if len(file_content) > MAX_FILE_SIZE:
-        await file.close()
-        raise HTTPException(status_code=413, detail="File is too large")
-    if not file_content:
-        await file.close()
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    await file.close()
+    valid, err_msg = validate_uploaded_document(safe_name, file_content)
+    if not valid:
+        raise HTTPException(status_code=400, detail=err_msg or "Invalid resume file")
+
     unique_filename = f"{uuid4().hex}{file_extension}"
     file_path = UPLOAD_DIR / unique_filename
     try:
-        file_path.write_bytes(file_content)
-        applicant.resume_path = str(file_path)
+        stored_doc = models.StoredDocument(
+            filename=safe_name,
+            content_type=file.content_type or "application/octet-stream",
+            size_bytes=len(file_content),
+            sha256=hashlib.sha256(file_content).hexdigest(),
+            data=file_content,
+        )
+        db.add(stored_doc)
+        db.flush()
+
+        try:
+            file_path.write_bytes(file_content)
+            applicant.resume_path = str(file_path)
+        except OSError:
+            applicant.resume_path = None
+
+        applicant.document_id = stored_doc.id
         db.commit()
         db.refresh(applicant)
     except Exception:
         db.rollback()
         if file_path.exists():
-            file_path.unlink()
+            file_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="Failed to save resume")
-    finally:
-        await file.close()
-    return {"message": "Resume uploaded successfully", "applicant_id": applicant.id, "filename": unique_filename, "resume_path": applicant.resume_path}
+
+    return {
+        "message": "Resume uploaded successfully",
+        "applicant_id": applicant.id,
+        "filename": safe_name,
+        "document_id": applicant.document_id,
+        "resume_path": applicant.resume_path,
+    }
 
 
 @app.get("/applicants/{applicant_id}/resume/text")
@@ -1531,10 +1597,13 @@ def extract_applicant_resume(
     applicant = db.query(models.Applicant).filter(models.Applicant.id == applicant_id).first()
     if applicant is None:
         raise HTTPException(status_code=404, detail="Applicant not found")
-    if not applicant.resume_path:
+    if not applicant.document_id and not applicant.resume_path:
         raise HTTPException(status_code=404, detail="No resume uploaded for this applicant")
     try:
-        extracted_text = extract_resume_text(applicant.resume_path)
+        if applicant.document_id and applicant.document:
+            extracted_text = extract_document_bytes(applicant.document.data, applicant.document.filename).text
+        else:
+            extracted_text = extract_resume_text(applicant.resume_path)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Resume file not found on server")
     except Exception:
@@ -1553,10 +1622,13 @@ def extract_candidate_profile(
     applicant = db.query(models.Applicant).filter(models.Applicant.id == applicant_id).first()
     if applicant is None:
         raise HTTPException(status_code=404, detail="Applicant not found")
-    if not applicant.resume_path:
+    if not applicant.document_id and not applicant.resume_path:
         raise HTTPException(status_code=404, detail="No resume uploaded for this applicant")
     try:
-        resume_text = extract_resume_text(applicant.resume_path)
+        if applicant.document_id and applicant.document:
+            resume_text = extract_document_bytes(applicant.document.data, applicant.document.filename).text
+        else:
+            resume_text = extract_resume_text(applicant.resume_path)
         if not resume_text:
             raise HTTPException(status_code=422, detail="No readable text found in resume")
         candidate_profile = extract_candidate_details(resume_text)

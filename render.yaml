@@ -1,24 +1,24 @@
 services:
   - type: web
     name: agentic-mail-api
-    runtime: docker
+    runtime: python
+    branch: main
     rootDir: backend
-    dockerfilePath: ./Dockerfile
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: PYTHON_VERSION
+        value: 3.12.7
       - key: DATABASE_URL
-        fromDatabase:
-          name: agentic-mail-db
-          property: connectionString
+        sync: false
       - key: APP_SECRET_KEY
         generateValue: true
       - key: WEBHOOK_SECRET
         generateValue: true
       - key: FRONTEND_URL
-        value: https://your-vercel-app.vercel.app
+        value: https://agentic-mail-ashy.vercel.app
       - key: CORS_ORIGINS
-        value: https://your-vercel-app.vercel.app
-
-databases:
-  - name: agentic-mail-db
-    plan: free
+        value: https://agentic-mail-ashy.vercel.app

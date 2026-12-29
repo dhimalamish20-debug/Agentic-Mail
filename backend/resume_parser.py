@@ -1,14 +1,16 @@
 """
 Block 1 — 2-Step Document Extractor (Blueprint Page 3 & Page 6 Setback #3):
+Supports both in-memory bytes (for persistent PostgreSQL storage on ephemeral cloud hosts like Render)
+and local filesystem paths (backward compatible).
 Step 1: Fast text extraction (pypdf / python-docx / plain text).
 Step 2: If extracted text is empty or garbled (< 100 chars), automatically fall back
-        to Vision/OCR via Gemini multimodal API when configured, or report unreadable
-        so Block 1 can trigger a polite one-time auto-reply requesting a standard PDF.
+        to Vision/OCR via Gemini multimodal API when configured.
 """
 
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
 import urllib.error
@@ -31,6 +33,29 @@ class ExtractionResult:
     warning: str | None = None
 
 
+def validate_uploaded_document(filename: str, content: bytes) -> tuple[bool, str | None]:
+    """
+    Security check: validates file extension, non-empty size, and file magic bytes
+    so disguised executables or corrupt uploads are rejected early.
+    """
+    ext = Path(filename or "").suffix.lower()
+    if ext not in {".pdf", ".docx", ".txt"}:
+        return False, "Only PDF, DOCX, and TXT files are allowed."
+    if not content:
+        return False, "Uploaded file is empty."
+    if len(content) > settings.MAX_FILE_SIZE:
+        return False, f"File exceeds maximum allowed size ({settings.MAX_FILE_SIZE // (1024 * 1024)} MB)."
+
+    if ext == ".pdf" and not content[:5].startswith(b"%PDF-"):
+        return False, "Invalid PDF file signature."
+    if ext == ".docx" and not content[:4].startswith(b"PK\x03\x04"):
+        return False, "Invalid DOCX file signature."
+    if ext == ".txt" and b"\x00" in content[:1024]:
+        return False, "Invalid plain-text file (binary content detected)."
+
+    return True, None
+
+
 def _is_garbled_or_empty(text: str) -> bool:
     cleaned = re.sub(r"\s+", " ", text or "").strip()
     if len(cleaned) < 100:
@@ -39,12 +64,11 @@ def _is_garbled_or_empty(text: str) -> bool:
     return printable_ratio < 0.65
 
 
-def _gemini_vision_ocr_pdf(path: Path) -> str | None:
+def _gemini_vision_ocr_pdf_bytes(raw_bytes: bytes) -> str | None:
     """Fallback OCR for scanned PDFs using Gemini's native inline PDF Vision support."""
     if not settings.GEMINI_API_KEY:
         return None
     try:
-        raw_bytes = path.read_bytes()
         if len(raw_bytes) > 8 * 1024 * 1024:
             return None
         b64_data = base64.b64encode(raw_bytes).decode("ascii")
@@ -92,17 +116,14 @@ def _gemini_vision_ocr_pdf(path: Path) -> str | None:
     return None
 
 
-def extract_document(file_path: str) -> ExtractionResult:
-    path = Path(file_path)
-    if not path.exists():
-        raise FileNotFoundError("Document file not found")
-
-    extension = path.suffix.lower()
+def extract_document_bytes(raw_bytes: bytes, filename: str) -> ExtractionResult:
+    """Extracts text directly from raw document bytes (persistent cloud storage friendly)."""
+    extension = Path(filename or "").suffix.lower()
     raw_text = ""
 
     try:
         if extension == ".pdf":
-            reader = PdfReader(str(path))
+            reader = PdfReader(io.BytesIO(raw_bytes))
             if getattr(reader, "is_encrypted", False):
                 return ExtractionResult(
                     text="",
@@ -114,7 +135,7 @@ def extract_document(file_path: str) -> ExtractionResult:
             pages = [page.extract_text() or "" for page in reader.pages]
             raw_text = "\n".join(pages).strip()
         elif extension == ".docx":
-            document = Document(str(path))
+            document = Document(io.BytesIO(raw_bytes))
             paragraphs = [p.text for p in document.paragraphs if p.text.strip()]
             table_cells = [
                 cell.text.strip()
@@ -125,7 +146,7 @@ def extract_document(file_path: str) -> ExtractionResult:
             ]
             raw_text = "\n".join(paragraphs + table_cells).strip()
         elif extension in {".txt", ".md"}:
-            raw_text = path.read_text(encoding="utf-8", errors="ignore").strip()
+            raw_text = raw_bytes.decode("utf-8", errors="ignore").strip()
         else:
             raise ValueError(f"Unsupported document format: {extension}")
     except ValueError:
@@ -147,9 +168,8 @@ def extract_document(file_path: str) -> ExtractionResult:
             char_count=len(raw_text),
         )
 
-    # Step 2: Vision / OCR fallback for scanned PDFs
     if extension == ".pdf":
-        ocr_text = _gemini_vision_ocr_pdf(path)
+        ocr_text = _gemini_vision_ocr_pdf_bytes(raw_bytes)
         if ocr_text and not _is_garbled_or_empty(ocr_text):
             return ExtractionResult(
                 text=ocr_text,
@@ -166,6 +186,13 @@ def extract_document(file_path: str) -> ExtractionResult:
         char_count=len(raw_text),
         warning="Document appears to be a scanned image or contains fewer than 100 readable characters.",
     )
+
+
+def extract_document(file_path: str) -> ExtractionResult:
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError("Document file not found")
+    return extract_document_bytes(path.read_bytes(), path.name)
 
 
 def extract_resume_text(file_path: str) -> str:

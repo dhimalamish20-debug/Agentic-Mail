@@ -116,7 +116,7 @@ export function EmailConnectPanel({ mailbox, onUpdated, onOpenApplication }: Pro
                 Connect Real Company Mailbox (Automatic IMAP + SMTP Sync)
               </h2>
               <p className="mt-1 text-xs text-slate-500">
-                Once connected, anyone who sends a CV/email to your company inbox is automatically screened through Block 1 → Block 2 → Block 3, receives real Q&amp;A follow-up emails, and lands in your Approval Queue — right from localhost!
+                Once connected, anyone who sends a CV/email to your company inbox is automatically screened through Block 1 → Block 2 → Block 3, receives real Q&amp;A follow-up emails, and lands in your Approval Queue automatically!
               </p>
             </div>
             {mailbox?.running && (

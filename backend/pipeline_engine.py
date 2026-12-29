@@ -15,6 +15,7 @@ STATE FLOW:
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,7 +29,7 @@ import mailer_service
 import models
 from config import settings
 from models import ApplicationState
-from resume_parser import extract_document
+from resume_parser import extract_document, extract_document_bytes, validate_uploaded_document
 
 
 ALLOWED_DOC_EXTENSIONS = {".pdf", ".docx", ".txt"}
@@ -202,26 +203,28 @@ def find_existing_application(
     )
 
 
-def _save_attachments(attachments: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str | None, str | None]:
-    """Saves valid uploaded attachments to uploads/resumes and returns metadata + primary doc path."""
+def _save_attachments(
+    db: Session,
+    attachments: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str | None, str | None, int | None]:
+    """
+    Validates & persists uploaded attachments into PostgreSQL (StoredDocument) so resumes
+    survive ephemeral cloud restarts (e.g. Render), plus writes a best-effort local cache copy.
+    """
     saved_meta: list[dict[str, Any]] = []
     primary_path: str | None = None
     primary_filename: str | None = None
+    primary_doc_id: int | None = None
 
     for att in attachments or []:
-        filename = att.get("filename") or "document.pdf"
+        filename = Path(att.get("filename") or "document.pdf").name
         ext = Path(filename).suffix.lower()
         content_bytes: bytes | None = None
 
         if att.get("saved_path") and Path(att["saved_path"]).exists():
             saved_path = str(att["saved_path"])
-            saved_meta.append({"filename": filename, "path": saved_path, "content_type": att.get("content_type", "")})
-            if ext in ALLOWED_DOC_EXTENSIONS and not primary_path:
-                primary_path = saved_path
-                primary_filename = filename
-            continue
-
-        if att.get("content_base64"):
+            content_bytes = Path(saved_path).read_bytes()
+        elif att.get("content_base64"):
             try:
                 content_bytes = base64.b64decode(att["content_base64"])
             except Exception:
@@ -232,29 +235,56 @@ def _save_attachments(attachments: list[dict[str, Any]]) -> tuple[list[dict[str,
                 ext = ".txt"
                 filename = f"{Path(filename).stem}.txt"
 
-        if not content_bytes or len(content_bytes) > settings.MAX_FILE_SIZE:
-            continue
-        if ext not in ALLOWED_DOC_EXTENSIONS:
+        if not content_bytes:
             continue
 
+        valid, _reason = validate_uploaded_document(filename, content_bytes)
+        if not valid:
+            continue
+
+        # 1. Persist binary in PostgreSQL so files survive Render container restarts/redeploys
+        content_type = att.get("content_type") or (
+            "application/pdf"
+            if ext == ".pdf"
+            else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            if ext == ".docx"
+            else "text/plain"
+        )
+        stored_doc = models.StoredDocument(
+            filename=filename,
+            content_type=content_type,
+            size_bytes=len(content_bytes),
+            sha256=hashlib.sha256(content_bytes).hexdigest(),
+            data=content_bytes,
+        )
+        db.add(stored_doc)
+        db.flush()
+
+        # 2. Best-effort local disk cache (optional — never fails if cloud filesystem is read-only)
+        local_path_str: str | None = None
         unique_name = f"{uuid4().hex}{ext}"
-        file_path = settings.UPLOAD_DIR / unique_name
-        file_path.write_bytes(content_bytes)
+        try:
+            file_path = settings.UPLOAD_DIR / unique_name
+            file_path.write_bytes(content_bytes)
+            local_path_str = str(file_path)
+        except OSError:
+            local_path_str = None
 
         saved_meta.append(
             {
                 "filename": filename,
+                "document_id": stored_doc.id,
                 "stored_filename": unique_name,
-                "path": str(file_path),
-                "content_type": att.get("content_type", "application/octet-stream"),
+                "content_type": content_type,
                 "size_bytes": len(content_bytes),
             }
         )
-        if not primary_path:
-            primary_path = str(file_path)
+        if primary_doc_id is None:
+            primary_doc_id = stored_doc.id
+            primary_path = local_path_str
             primary_filename = filename
 
-    return saved_meta, primary_path, primary_filename
+    return saved_meta, primary_path, primary_filename, primary_doc_id
 
 
 # ==========================================
@@ -326,8 +356,14 @@ def _run_blocks_1_and_2(
         and re.search(r"https?://[^\s]+|github\.com/|linkedin\.com/in/", email_body or "", re.IGNORECASE)
     )
 
-    if application.resume_path:
+    if application.document_id and application.document:
+        doc_res = extract_document_bytes(application.document.data, application.document.filename)
+    elif application.resume_path and Path(application.resume_path).exists():
         doc_res = extract_document(application.resume_path)
+    else:
+        doc_res = None
+
+    if doc_res is not None:
         if not doc_res.is_readable:
             extraction_warning = doc_res.warning
             if application.reminder_count == 0:
@@ -538,8 +574,8 @@ def process_inbound_email(
     if not pipeline:
         raise ValueError("No active pipeline exists to route this email. Create a pipeline first.")
 
-    # 4. Save valid attachments
-    saved_attachments, primary_doc_path, primary_doc_name = _save_attachments(attachments or [])
+    # 4. Save valid attachments (persisted in PostgreSQL StoredDocument + local cache)
+    saved_attachments, primary_doc_path, primary_doc_name, primary_doc_id = _save_attachments(db, attachments or [])
 
     # 5. Thread Matching — Existing Application vs New Applicant
     application = find_existing_application(
@@ -566,14 +602,16 @@ def process_inbound_email(
             qa_form_token=uuid4().hex[:16],
             resume_path=primary_doc_path,
             resume_filename=primary_doc_name,
+            document_id=primary_doc_id,
         )
         db.add(application)
         db.flush()
         msg_type = "initial"
     else:
-        if primary_doc_path:
+        if primary_doc_id is not None or primary_doc_path:
             application.resume_path = primary_doc_path
             application.resume_filename = primary_doc_name
+            application.document_id = primary_doc_id
         msg_type = "qa_reply" if application.current_state == ApplicationState.BLOCK3_QA_SENT else "initial"
 
     inbound_msg = models.Message(
@@ -873,16 +911,27 @@ def run_gdpr_retention_cleanup(db: Session, force_all_rejected: bool = False) ->
     records_anonymized = 0
 
     for app in targets:
+        deleted_doc = False
+        if app.document_id:
+            doc = db.query(models.StoredDocument).filter(models.StoredDocument.id == app.document_id).first()
+            app.document_id = None
+            if doc:
+                db.delete(doc)
+                deleted_doc = True
+
         if app.resume_path:
             p = Path(app.resume_path)
             if p.exists():
                 try:
                     p.unlink()
-                    files_deleted += 1
+                    deleted_doc = True
                 except OSError:
                     pass
             app.resume_path = None
             app.resume_filename = None
+
+        if deleted_doc:
+            files_deleted += 1
 
         app.sender_name = f"Anonymized Applicant #{app.id}"
         app.sender_email = f"redacted-{app.id}@anonymized.local"
