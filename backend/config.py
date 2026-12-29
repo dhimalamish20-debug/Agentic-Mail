@@ -13,11 +13,16 @@ class Settings:
     def reload(self) -> None:
         load_dotenv(ENV_FILE_PATH, override=True)
 
-        # Database URL — set via backend/.env or cloud Environment Variables (no real password in git!)
-        self.DATABASE_URL: str = os.getenv(
+        # Database URL — auto-normalizes Railway/Render/Neon/Supabase postgres:// URLs for psycopg v3
+        raw_db_url = os.getenv(
             "DATABASE_URL",
             "postgresql+psycopg://postgres:CHANGE_ME@localhost:5432/agentic_mail",
-        )
+        ).strip()
+        if raw_db_url.startswith("postgres://"):
+            raw_db_url = "postgresql+psycopg://" + raw_db_url[len("postgres://") :]
+        elif raw_db_url.startswith("postgresql://"):
+            raw_db_url = "postgresql+psycopg://" + raw_db_url[len("postgresql://") :]
+        self.DATABASE_URL: str = raw_db_url
         self.FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
         self.BACKEND_URL: str = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
         self.CORS_ORIGINS: list[str] = [

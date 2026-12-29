@@ -170,15 +170,31 @@ def test_mailbox_credentials(
         errors.append(f"IMAP login failed ({imap_host}:{imap_port}): {exc}")
 
     try:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as smtp:
-            smtp.ehlo()
-            if smtp_use_tls:
-                smtp.starttls()
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as smtp:
                 smtp.ehlo()
-            smtp.login(email_user, app_password)
-            smtp_ok = True
+                smtp.login(email_user, app_password)
+                smtp_ok = True
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as smtp:
+                smtp.ehlo()
+                if smtp_use_tls:
+                    smtp.starttls()
+                    smtp.ehlo()
+                smtp.login(email_user, app_password)
+                smtp_ok = True
     except Exception as exc:
-        errors.append(f"SMTP login failed ({smtp_host}:{smtp_port}): {exc}")
+        # Automatic fallback to SSL port 465 when port 587 STARTTLS is blocked by ISP/antivirus
+        if smtp_port == 587:
+            try:
+                with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as smtp:
+                    smtp.ehlo()
+                    smtp.login(email_user, app_password)
+                    smtp_ok = True
+            except Exception as exc2:
+                errors.append(f"SMTP login failed ({smtp_host}:587 & 465): {exc2}")
+        else:
+            errors.append(f"SMTP login failed ({smtp_host}:{smtp_port}): {exc}")
 
     return {"ok": imap_ok and smtp_ok, "imap_ok": imap_ok, "smtp_ok": smtp_ok, "errors": errors}
 
