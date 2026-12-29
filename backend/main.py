@@ -16,6 +16,7 @@ import html
 import json
 import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -82,6 +83,7 @@ def experience_to_days(value: int, unit: str) -> int:
 # ==========================================
 
 logger = logging.getLogger("agentic_mail")
+APP_STARTED_AT = time.monotonic()
 
 
 @asynccontextmanager
@@ -226,18 +228,36 @@ def _serialize_application_detail(app_obj: models.Application) -> ApplicationDet
 
 
 # ==========================================
-# PUBLIC HEALTH CHECK (NO SENSITIVE DATA)
+# PUBLIC HEALTH CHECK & KEEP-ALIVE (GET + HEAD FOR UPTIMEROBOT)
 # ==========================================
 
-@app.get("/")
-def home():
+@app.api_route("/", methods=["GET", "HEAD"])
+def home(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=200)
     return {"message": "Agentic Mail API", "status": "running", "version": "2.3.0"}
 
 
-@app.get("/health")
-def health():
+@app.api_route("/ping", methods=["GET", "HEAD"])
+def ping(request: Request):
+    """Lightweight liveness endpoint for UptimeRobot keep-alive pings (zero DB overhead)."""
+    if request.method == "HEAD":
+        return Response(status_code=200)
+    return {
+        "status": "ok",
+        "application": "Agentic Mail",
+        "uptime_seconds": round(time.monotonic() - APP_STARTED_AT, 1),
+        "imap_running": imap_worker.imap_worker.running,
+    }
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health(request: Request):
+    """Full health check (GET + HEAD): verifies live PostgreSQL connectivity for Render & UptimeRobot."""
     db_ok, db_error = check_database_health()
     if not db_ok:
+        if request.method == "HEAD":
+            return Response(status_code=503)
         return JSONResponse(
             status_code=503,
             content={
@@ -247,11 +267,15 @@ def health():
                 "detail": db_error,
             },
         )
+    if request.method == "HEAD":
+        return Response(status_code=200)
     return {
         "status": "healthy",
         "application": "Agentic Mail",
         "database": "connected",
         "environment": settings.ENVIRONMENT,
+        "uptime_seconds": round(time.monotonic() - APP_STARTED_AT, 1),
+        "imap_running": imap_worker.imap_worker.running,
     }
 
 
