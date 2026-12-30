@@ -54,7 +54,8 @@ class PipelineCreate(BaseModel):
     allow_portfolio_link: bool = True
     block2_criteria: Block2CriteriaConfig = Field(default_factory=Block2CriteriaConfig)
     block3_questions: list[Block3QuestionConfig] = Field(default_factory=list)
-    qa_pass_threshold: int = Field(default=65, ge=0, le=100)
+    block3_question_sets: list[dict[str, Any]] = Field(default_factory=list)
+    qa_pass_threshold: int = Field(default=70, ge=0, le=100)
     approval_email_subject: str = "Next steps: {pipeline_name}"
     approval_email_template: str = ""
     rejection_email_template: str = ""
@@ -77,6 +78,7 @@ class PipelineUpdate(BaseModel):
     allow_portfolio_link: bool | None = None
     block2_criteria: Block2CriteriaConfig | None = None
     block3_questions: list[Block3QuestionConfig] | None = None
+    block3_question_sets: list[dict[str, Any]] | None = None
     qa_pass_threshold: int | None = Field(default=None, ge=0, le=100)
     approval_email_subject: str | None = None
     approval_email_template: str | None = None
@@ -101,6 +103,7 @@ class PipelineResponse(BaseModel):
     allow_portfolio_link: bool
     block2_criteria: dict[str, Any]
     block3_questions: list[dict[str, Any]]
+    block3_question_sets: list[dict[str, Any]] = Field(default_factory=list)
     qa_pass_threshold: int
     approval_email_subject: str
     approval_email_template: str
@@ -176,6 +179,9 @@ class ScreeningResponse(BaseModel):
     block2_score: int | None
     block2_status: str | None
     block2_details: dict[str, Any]
+    qa_variant_id: str | None = None
+    qa_variant_label: str | None = None
+    assigned_questions: list[dict[str, Any]] = Field(default_factory=list)
     block3_score: int | None
     block3_status: str | None
     block3_answers: dict[str, Any]
@@ -268,6 +274,8 @@ class QAFormPublicResponse(BaseModel):
     sender_name: str | None
     current_state: str
     already_submitted: bool
+    qa_variant_id: str | None = None
+    qa_variant_label: str | None = None
     questions: list[dict[str, Any]]
 
 

@@ -34,6 +34,7 @@ import imap_worker
 import mailer_service
 import models
 import pipeline_engine
+import qa_bank
 from ai_gateway import ai_gateway
 from candidate_extractor import extract_candidate_details
 from config import settings
@@ -751,7 +752,8 @@ def instantiate_template(
         allow_portfolio_link=data.get("allow_portfolio_link", True),
         block2_criteria=data.get("block2_criteria", {}),
         block3_questions=data.get("block3_questions", []),
-        qa_pass_threshold=data.get("qa_pass_threshold", 65),
+        block3_question_sets=data.get("block3_question_sets", []),
+        qa_pass_threshold=data.get("qa_pass_threshold", 70),
         approval_email_subject=data.get("approval_email_subject", "Next steps: {pipeline_name}"),
         approval_email_template=data.get("approval_email_template", ""),
         rejection_email_template=data.get("rejection_email_template", ""),
@@ -797,6 +799,7 @@ def create_pipeline(
         allow_portfolio_link=payload.allow_portfolio_link,
         block2_criteria=payload.block2_criteria.model_dump(),
         block3_questions=[q.model_dump() for q in payload.block3_questions],
+        block3_question_sets=payload.block3_question_sets,
         qa_pass_threshold=payload.qa_pass_threshold,
         approval_email_subject=payload.approval_email_subject,
         approval_email_template=payload.approval_email_template,
@@ -1295,13 +1298,47 @@ def get_public_qa_form(qa_token: str, db: Session = Depends(get_db)):
     if not app_obj:
         raise HTTPException(status_code=404, detail="Q&A link not found or expired")
     already = app_obj.current_state not in {ApplicationState.BLOCK3_QA_SENT, ApplicationState.BLOCK2_PASSED}
+
+    screening = app_obj.screening
+    if not screening:
+        screening = models.Screening(application_id=app_obj.id)
+        db.add(screening)
+        db.flush()
+
+    if screening.assigned_questions:
+        assigned = list(screening.assigned_questions)
+        variant_id = screening.qa_variant_id
+        variant_label = screening.qa_variant_label
+    elif app_obj.pipeline:
+        variant_id, variant_label, assigned = qa_bank.select_qa_form_for_application(
+            db=db,
+            pipeline=app_obj.pipeline,
+            application=app_obj,
+        )
+        screening.qa_variant_id = variant_id
+        screening.qa_variant_label = variant_label
+        screening.assigned_questions = assigned
+        db.commit()
+    else:
+        assigned = []
+        variant_id = None
+        variant_label = None
+
+    # Security / anti-cheating: NEVER expose expected_criteria or required_concepts to the applicant!
+    public_questions = [
+        {"id": q.get("id", f"q{idx + 1}"), "question": q.get("question", "")}
+        for idx, q in enumerate(assigned)
+    ]
+
     return QAFormPublicResponse(
         application_id=app_obj.id,
         pipeline_name=app_obj.pipeline.name if app_obj.pipeline else "Screening",
         sender_name=app_obj.sender_name,
         current_state=app_obj.current_state,
         already_submitted=already,
-        questions=app_obj.pipeline.block3_questions if app_obj.pipeline else [],
+        qa_variant_id=variant_id,
+        qa_variant_label=variant_label,
+        questions=public_questions,
     )
 
 

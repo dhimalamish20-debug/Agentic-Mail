@@ -28,6 +28,7 @@ import ai_service
 import email_filter
 import mailer_service
 import models
+import qa_bank
 from config import settings
 from models import ApplicationState
 from resume_parser import extract_document, extract_document_bytes, validate_uploaded_document
@@ -323,19 +324,43 @@ def send_block3_qa_invite(
     pipeline: models.Pipeline,
     application: models.Application,
 ) -> models.Message:
-    questions = pipeline.block3_questions or []
-    qa_url = f"{settings.FRONTEND_URL}/qa/{application.qa_form_token}"
-    q_lines = "\n".join(f"{idx + 1}. {q['question']}" for idx, q in enumerate(questions))
+    # Assign a unique randomized tricky Q&A form variant (out of 7 field-specific forms)
+    # using anti-collision shuffle-bag selection so consecutive applicants never get identical questions.
+    variant_id, variant_label, questions = qa_bank.select_qa_form_for_application(
+        db=db,
+        pipeline=pipeline,
+        application=application,
+    )
 
-    subject = f"Re: {application.subject or pipeline.name} — Quick Follow-Up Questions"
+    screening = (
+        db.query(models.Screening)
+        .filter(models.Screening.application_id == application.id)
+        .first()
+    )
+    if not screening:
+        screening = models.Screening(application_id=application.id)
+        db.add(screening)
+        db.flush()
+
+    screening.qa_variant_id = variant_id
+    screening.qa_variant_label = variant_label
+    screening.assigned_questions = questions
+    db.flush()
+
+    qa_url = f"{settings.FRONTEND_URL}/qa/{application.qa_form_token}"
+    q_lines = "\n\n".join(f"{idx + 1}. {q['question']}" for idx, q in enumerate(questions))
+
+    subject = f"Re: {application.subject or pipeline.name} — Domain Screening Questions"
     body = (
         f"Hi {application.sender_name or 'there'},\n\n"
-        f"Thanks for reaching out regarding {pipeline.name}! Your profile cleared our initial review, "
-        f"and we have {len(questions)} quick questions to complete your screening:\n\n"
+        f"Thanks for reaching out regarding {pipeline.name}! Your profile cleared our initial review. "
+        f"To complete your screening, please answer your assigned {len(questions)} scenario questions "
+        f"({variant_label}):\n\n"
         f"{q_lines}\n\n"
-        f"Fastest option (60-second clean form):\n"
+        f"Fastest option (structured form linked directly to your thread):\n"
         f"{qa_url}\n\n"
-        f"Or simply reply directly to this email with your numbered answers.\n\n"
+        f"Or reply directly to this email with your numbered answers. Please be specific and concrete — "
+        f"generic or vague answers will not pass technical/domain review.\n\n"
         f"Best regards,\n"
         f"{pipeline.name} Screening Team"
     )
@@ -499,8 +524,9 @@ def _run_blocks_1_and_2(
         application.block2_passed = True
         application.current_state = ApplicationState.BLOCK2_PASSED
 
-        # Automatically trigger Block 3 Q&A if questions exist; otherwise go straight to Human Approval!
-        if pipeline.block3_questions:
+        # Automatically trigger Block 3 Q&A if questions or field form bank exist; otherwise go straight to Human Approval
+        has_qa_forms = bool(pipeline.block3_questions or qa_bank.get_question_sets_for_pipeline(pipeline))
+        if has_qa_forms:
             send_block3_qa_invite(db, pipeline, application)
             return {"stage": "BLOCK3", "outcome": ApplicationState.BLOCK3_QA_SENT, "score": block2_res["score"]}
         else:
@@ -1087,10 +1113,26 @@ def evaluate_and_advance_qa(
         db.add(screening)
         db.flush()
 
+    # Always grade against this applicant's exact assigned randomized form!
+    if screening.assigned_questions:
+        active_questions = list(screening.assigned_questions)
+        variant_id = screening.qa_variant_id or "assigned"
+        variant_label = screening.qa_variant_label or "Assigned Form"
+    else:
+        variant_id, variant_label, active_questions = qa_bank.select_qa_form_for_application(
+            db=db,
+            pipeline=pipeline,
+            application=application,
+        )
+        screening.qa_variant_id = variant_id
+        screening.qa_variant_label = variant_label
+        screening.assigned_questions = active_questions
+        db.flush()
+
     if record_web_message:
         formatted = "\n\n".join(
             f"Q ({q['id']}): {q['question']}\nA: {answers.get(q['id'], '')}"
-            for q in (pipeline.block3_questions or [])
+            for q in active_questions
         )
         msg = models.Message(
             application_id=application.id,
@@ -1098,10 +1140,10 @@ def evaluate_and_advance_qa(
             message_type="qa_reply",
             sender=application.sender_email,
             recipient=pipeline.intake_email,
-            subject=f"Web Q&A Submission — {pipeline.name}",
+            subject=f"Web Q&A Submission ({variant_label}) — {pipeline.name}",
             raw_body=formatted,
             rfc_message_id=mailer_service.generate_rfc_message_id(),
-            headers_json={"X-Source": "web_qa_form"},
+            headers_json={"X-Source": "web_qa_form", "X-QA-Variant": variant_id},
             attachments_json=[],
             delivery_status="received",
         )
@@ -1119,13 +1161,15 @@ def evaluate_and_advance_qa(
         )
 
     qa_eval, tier2_model = ai_service.evaluate_block3_qa(
-        questions=pipeline.block3_questions or [],
+        questions=active_questions,
         answers=answers,
         raw_reply_text=raw_reply_text,
         qa_pass_threshold=pipeline.qa_pass_threshold,
         db=db,
         allow_ai=True,
     )
+    qa_eval["qa_variant_id"] = variant_id
+    qa_eval["qa_variant_label"] = variant_label
 
     screening.block3_answers = answers or {"raw_email_reply": raw_reply_text or ""}
     screening.block3_score = qa_eval["overall_qa_score"]

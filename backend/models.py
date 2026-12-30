@@ -158,6 +158,9 @@ class Pipeline(Base):
     # Block 3 Q&A questions JSON:
     # [{"id": "q1", "question": "...", "expected_criteria": "..."}]
     block3_questions = Column(JSON, nullable=False, default=list)
+    # Optional custom pool of 6-7 randomized Q&A form variants:
+    # [{"variant_id": "form_a", "label": "Form A — ...", "questions": [...]}]
+    block3_question_sets = Column(JSON, nullable=False, default=list)
     qa_pass_threshold = Column(Integer, nullable=False, default=65)
 
     # Final Stage & Value Adds
@@ -276,7 +279,10 @@ class Screening(Base):
     block2_status = Column(String(32), nullable=True)  # PASS | BORDERLINE | FAIL
     block2_details = Column(JSON, nullable=False, default=dict)
 
-    # Block 3 Q&A output
+    # Block 3 Q&A output (per-applicant randomized form variant + strict grading)
+    qa_variant_id = Column(String(64), nullable=True, index=True)
+    qa_variant_label = Column(String(160), nullable=True)
+    assigned_questions = Column(JSON, nullable=False, default=list)
     block3_score = Column(Integer, nullable=True)
     block3_status = Column(String(32), nullable=True)  # PASS | FAIL | PENDING
     block3_answers = Column(JSON, nullable=False, default=dict)

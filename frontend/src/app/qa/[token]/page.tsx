@@ -15,6 +15,7 @@ function PublicQAFormInner() {
   const [error, setError] = useState<string | null>(null);
   const [pipelineName, setPipelineName] = useState("");
   const [senderName, setSenderName] = useState<string | null>(null);
+  const [variantLabel, setVariantLabel] = useState<string | null>(null);
   const [questions, setQuestions] = useState<Block3Question[]>([]);
   const [alreadySubmitted, setAlreadySubmitted] = useState(false);
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -28,6 +29,7 @@ function PublicQAFormInner() {
       .then((data) => {
         setPipelineName(data.pipeline_name);
         setSenderName(data.sender_name || null);
+        setVariantLabel(data.qa_variant_label || null);
         setQuestions(data.questions || []);
         setAlreadySubmitted(data.already_submitted);
         const init: Record<string, string> = {};
@@ -112,28 +114,35 @@ function PublicQAFormInner() {
           ) : (
             <form onSubmit={handleSubmit} className="space-y-5">
               <div>
-                <span className="rounded-md border border-[#e6e6e2] bg-[#f7f7f5] px-2.5 py-1 text-[11px] font-semibold text-[#3f3f3a]">
-                  {pipelineName}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-md border border-[#e6e6e2] bg-[#f7f7f5] px-2.5 py-1 text-[11px] font-semibold text-[#3f3f3a]">
+                    {pipelineName}
+                  </span>
+                  {variantLabel && (
+                    <span className="rounded-md border border-[#bfdbfe] bg-[#eff6ff] px-2.5 py-1 text-[11px] font-medium text-[#1e40af]">
+                      {variantLabel}
+                    </span>
+                  )}
+                </div>
                 <h2 className="mt-3 text-[19px] font-semibold tracking-[-0.02em] text-[#141413]">
-                  Hi {senderName || "there"} — {questions.length} quick follow-up questions
+                  Hi {senderName || "there"} — {questions.length} domain screening questions
                 </h2>
                 <p className="mt-1 text-[12.5px] text-[#575752]">
-                  Your initial submission cleared our criteria check. Complete the brief answers below so our team can finalize review.
+                  Each applicant receives a uniquely assigned question set. Give concrete, specific technical or commercial answers — vague or generic responses will not pass review.
                 </p>
               </div>
 
               {questions.map((q, idx) => (
                 <div key={q.id} className="space-y-1.5">
-                  <label className="block text-[13px] font-medium text-[#141413]">
+                  <label className="block text-[13px] font-medium leading-snug text-[#141413]">
                     {idx + 1}. {q.question}
                   </label>
                   <Textarea
                     required
-                    rows={3}
+                    rows={4}
                     value={answers[q.id] || ""}
                     onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })}
-                    placeholder="Write a clear, concise response..."
+                    placeholder="Explain the root cause, concrete mechanism, or exact specifics..."
                   />
                 </div>
               ))}

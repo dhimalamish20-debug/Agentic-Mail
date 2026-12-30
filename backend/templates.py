@@ -2,7 +2,16 @@
 Ready-Made Gate Templates (Blueprint Page 5, Value Add #1):
 1-click starter templates for Job Applications, Client/Sales Inquiries,
 Vendor Pitches, and Partnerships so a company goes live in 3 minutes.
+Each template comes pre-loaded with 7 distinct, tricky, field-specific Q&A form variants
+so consecutive applicants never receive the same questions.
 """
+
+from qa_bank import (
+    CLIENT_SALES_FORMS,
+    HIRING_FRONTEND_FORMS,
+    PARTNERSHIP_FORMS,
+    VENDOR_FORMS,
+)
 
 GATE_TEMPLATES: list[dict] = [
     {
@@ -29,29 +38,9 @@ GATE_TEMPLATES: list[dict] = [
                 "borderline_threshold": 60,
                 "blind_screening": False,
             },
-            "block3_questions": [
-                {
-                    "id": "q1",
-                    "question": "What is your earliest start date and current notice period?",
-                    "expected_criteria": "Available within 0 to 60 days or immediate availability",
-                },
-                {
-                    "id": "q2",
-                    "question": "What is your target annual compensation / monthly rate expectation?",
-                    "expected_criteria": "Clear, reasonable compensation expectation within engineering range",
-                },
-                {
-                    "id": "q3",
-                    "question": "Describe one complex React/Next.js performance or architecture problem you personally solved.",
-                    "expected_criteria": "Concrete technical ownership, measurable outcome, specific React/Next.js depth",
-                },
-                {
-                    "id": "q4",
-                    "question": "Why does this role and our team excite you?",
-                    "expected_criteria": "Genuine interest and thoughtful motivation beyond a generic copy-paste",
-                },
-            ],
-            "qa_pass_threshold": 65,
+            "block3_questions": HIRING_FRONTEND_FORMS[0]["questions"],
+            "block3_question_sets": HIRING_FRONTEND_FORMS,
+            "qa_pass_threshold": 70,
             "approval_email_subject": "Interview Invitation — {pipeline_name}",
             "approval_email_template": (
                 "Hi {sender_name},\n\n"
@@ -100,24 +89,9 @@ GATE_TEMPLATES: list[dict] = [
                 "borderline_threshold": 55,
                 "blind_screening": False,
             },
-            "block3_questions": [
-                {
-                    "id": "q1",
-                    "question": "What is your estimated budget range for this engagement?",
-                    "expected_criteria": "Realistic commercial budget stated clearly",
-                },
-                {
-                    "id": "q2",
-                    "question": "What is your target launch deadline or key milestone date?",
-                    "expected_criteria": "Clear timeline with realistic delivery window",
-                },
-                {
-                    "id": "q3",
-                    "question": "Who is the key decision-maker on your side and what does success look like 90 days post-launch?",
-                    "expected_criteria": "Clear stakeholder alignment and measurable business goal",
-                },
-            ],
-            "qa_pass_threshold": 65,
+            "block3_questions": CLIENT_SALES_FORMS[0]["questions"],
+            "block3_question_sets": CLIENT_SALES_FORMS,
+            "qa_pass_threshold": 70,
             "approval_email_subject": "Let's schedule your discovery call — {pipeline_name}",
             "approval_email_template": (
                 "Hi {sender_name},\n\n"
@@ -164,24 +138,9 @@ GATE_TEMPLATES: list[dict] = [
                 "borderline_threshold": 60,
                 "blind_screening": False,
             },
-            "block3_questions": [
-                {
-                    "id": "q1",
-                    "question": "What is your transparent annual pricing for a 25-seat team and do you offer a 14-day pilot?",
-                    "expected_criteria": "Direct pricing numbers and pilot availability",
-                },
-                {
-                    "id": "q2",
-                    "question": "Are you SOC 2 Type II or ISO 27001 certified, and do you support zero-data-retention?",
-                    "expected_criteria": "Concrete security and privacy compliance details",
-                },
-                {
-                    "id": "q3",
-                    "question": "Name one comparable customer and the measurable result they achieved in 60 days.",
-                    "expected_criteria": "Specific, verifiable customer outcome",
-                },
-            ],
-            "qa_pass_threshold": 65,
+            "block3_questions": VENDOR_FORMS[0]["questions"],
+            "block3_question_sets": VENDOR_FORMS,
+            "qa_pass_threshold": 70,
             "approval_email_subject": "Vendor Demo Request — {pipeline_name}",
             "approval_email_template": (
                 "Hi {sender_name},\n\n"
@@ -228,24 +187,9 @@ GATE_TEMPLATES: list[dict] = [
                 "borderline_threshold": 58,
                 "blind_screening": False,
             },
-            "block3_questions": [
-                {
-                    "id": "q1",
-                    "question": "What specific partnership model are you proposing (co-marketing, referral, integration, or reseller)?",
-                    "expected_criteria": "Clear concrete model with mutual deliverables",
-                },
-                {
-                    "id": "q2",
-                    "question": "What is the size and profile of your active customer base or audience?",
-                    "expected_criteria": "Relevant, quantified audience matching B2B/tech decision makers",
-                },
-                {
-                    "id": "q3",
-                    "question": "What would a fast 30-day pilot collaboration look like?",
-                    "expected_criteria": "Actionable low-friction pilot proposal",
-                },
-            ],
-            "qa_pass_threshold": 65,
+            "block3_questions": PARTNERSHIP_FORMS[0]["questions"],
+            "block3_question_sets": PARTNERSHIP_FORMS,
+            "qa_pass_threshold": 70,
             "approval_email_subject": "Let's explore a partnership — {pipeline_name}",
             "approval_email_template": (
                 "Hi {sender_name},\n\n"

@@ -76,6 +76,30 @@ def init_database() -> None:
                         "ADD COLUMN IF NOT EXISTS document_id INTEGER REFERENCES stored_documents(id)"
                     )
                 )
+                conn.execute(
+                    text(
+                        "ALTER TABLE pipelines "
+                        "ADD COLUMN IF NOT EXISTS block3_question_sets JSONB NOT NULL DEFAULT '[]'::jsonb"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE screenings "
+                        "ADD COLUMN IF NOT EXISTS qa_variant_id VARCHAR(64)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE screenings "
+                        "ADD COLUMN IF NOT EXISTS qa_variant_label VARCHAR(160)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE screenings "
+                        "ADD COLUMN IF NOT EXISTS assigned_questions JSONB NOT NULL DEFAULT '[]'::jsonb"
+                    )
+                )
         logger.info("Database initialized successfully (%s)", redact_database_url(DATABASE_URL))
     except Exception as exc:
         logger.error(

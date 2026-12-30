@@ -918,10 +918,20 @@ export function ApprovalWorkspace({
                             {/* Block 3 */}
                             {detail.screening.block3_evaluation?.question_scores && (
                               <div className="rounded-xl border border-[#e6e6e2] p-4 space-y-3">
-                                <div className="flex items-center justify-between">
-                                  <h4 className="text-[13px] font-semibold text-[#141413]">
-                                    Block 3 · Automated Q&amp;A Scoring
-                                  </h4>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div>
+                                    <h4 className="text-[13px] font-semibold text-[#141413]">
+                                      Block 3 · Strict Domain Q&amp;A Scoring
+                                    </h4>
+                                    {(detail.screening.qa_variant_label ||
+                                      detail.screening.block3_evaluation.qa_variant_label) && (
+                                      <p className="mt-0.5 text-[11px] font-medium text-[#1e40af]">
+                                        Assigned Variant:{" "}
+                                        {detail.screening.qa_variant_label ||
+                                          detail.screening.block3_evaluation.qa_variant_label}
+                                      </p>
+                                    )}
+                                  </div>
                                   <ScorePill score={detail.screening.block3_score} />
                                 </div>
                                 <div className="space-y-2">
@@ -937,6 +947,18 @@ export function ApprovalWorkspace({
                                       <p className="mt-1.5 text-[#3f3f3a]">
                                         {qs.answer_excerpt || "(No response)"}
                                       </p>
+                                      {qs.concepts_matched && qs.concepts_matched.length > 0 && (
+                                        <div className="mt-1.5 flex flex-wrap gap-1">
+                                          {qs.concepts_matched.map((c) => (
+                                            <span
+                                              key={c}
+                                              className="rounded border border-[#a7f3d0] bg-[#ecfdf5] px-1.5 py-0.5 font-mono text-[10px] text-[#065f46]"
+                                            >
+                                              ✓ {c}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
                                       <p className="mt-1 text-[11px] text-[#7a7a73]">{qs.feedback}</p>
                                     </div>
                                   ))}

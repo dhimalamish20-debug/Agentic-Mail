@@ -241,18 +241,23 @@ export interface ScreeningData {
     reasoning?: string;
     blind_screening_applied?: boolean;
   };
+  qa_variant_id?: string | null;
+  qa_variant_label?: string | null;
   block3_score?: number | null;
   block3_status?: string | null;
   block3_answers: Record<string, string>;
   block3_evaluation: {
     overall_qa_score?: number;
     status?: string;
+    qa_variant_id?: string;
+    qa_variant_label?: string;
     question_scores?: Array<{
       id: string;
       question: string;
       answer_excerpt: string;
       score: number;
       signal: "green" | "yellow" | "red";
+      concepts_matched?: string[];
       feedback: string;
     }>;
     green_signals?: string[];
@@ -531,6 +536,8 @@ export const api = {
       sender_name?: string | null;
       current_state: string;
       already_submitted: boolean;
+      qa_variant_id?: string | null;
+      qa_variant_label?: string | null;
       questions: Block3Question[];
     }>(`/qa/${token}`),
   submitPublicQA: (token: string, answers: Record<string, string>) =>
